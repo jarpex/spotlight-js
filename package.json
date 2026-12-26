@@ -8,8 +8,10 @@
     "build:safe": "vite build -c vite.config.safe.js",
     "build:no-auto-init": "node scripts/run-build.js",
     "build:safe:no-auto-init": "node scripts/run-build.js --safe",
-    "lint": "eslint src",
-    "format": "prettier --write .",
+    "lint": "eslint src scripts test eslint.config.js vite.config.js vite.config.safe.js",
+    "test": "node --test test/*.test.js",
+    "format": "prettier --write src scripts test vite.config.js vite.config.safe.js eslint.config.js",
+    "format:check": "prettier --check src scripts test vite.config.js vite.config.safe.js eslint.config.js",
     "demo": "vite --open /demo/index.html"
   },
   "keywords": [
@@ -33,15 +35,11 @@
   "license": "MIT",
   "type": "commonjs",
   "devDependencies": {
-    "@rollup/plugin-replace": "^6.0.3",
-    "@rollup/plugin-strip": "^3.0.4",
     "csso": "^5.0.5",
     "eslint": "^9.39.1",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-import": "^2.32.0",
-    "html-minifier-terser": "^7.2.0",
     "prettier": "^3.8.1",
-    "svgo": "^4.0.1",
     "terser": "^5.46.1",
     "vite": "^8.0.5"
   }
