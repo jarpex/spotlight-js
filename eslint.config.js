@@ -1,4 +1,5 @@
 const importPlugin = require('eslint-plugin-import');
+const prettierConfig = require('eslint-config-prettier');
 
 module.exports = [
   { ignores: ['dist/', 'node_modules/', '.cache/'] },
@@ -83,4 +84,5 @@ module.exports = [
       'import/no-extraneous-dependencies': ['error', { devDependencies: true }],
     },
   },
+  prettierConfig,
 ];

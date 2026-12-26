@@ -2,16 +2,7 @@ const { defineConfig } = require('vite');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
-
-// --- Utils ---
-
-const safeRequire = (name) => {
-  try {
-    return require(name);
-  } catch {
-    return null;
-  }
-};
+const csso = require('csso');
 
 // Filter noisy logs from Vite/Rollup to avoid duplicate size reporting
 const patchLogs = () => {
@@ -55,7 +46,6 @@ const patchLogs = () => {
 
 patchLogs();
 
-// Detect CLI flag `--no-auto-init` or environment variable.
 const NO_AUTO_INIT_FLAG =
   process.argv.includes('--no-auto-init') ||
   process.env.SPOTLIGHT_NO_AUTO_INIT === '1';
@@ -73,10 +63,8 @@ const getBanner = () => {
   }
 };
 
-// --- Transformers ---
-
 const transformers = {
-  // Rename classes/IDs (spot-*) to short names (a, b, c...)
+  // Rename classes/IDs/CSS vars (spot-*) to short tokens (a, b, c...)
   shortenIds(code) {
     const idRegex = /(?<![\w-])spot-(?!light)[a-zA-Z0-9-]+/g;
     const ids = Array.from(new Set(code.match(idRegex) || [])).sort(
@@ -86,8 +74,8 @@ const transformers = {
     const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
     ids.forEach((id, i) => {
-      let res = '',
-        n = i;
+      let res = '';
+      let n = i;
       do {
         res = chars[n % chars.length] + res;
         n = Math.floor(n / chars.length) - 1;
@@ -98,85 +86,24 @@ const transformers = {
     return code.replace(idRegex, (m) => map.get(m));
   },
 
-  // Minify CSS template literals
+  // Minify CSS returned by #getCSSContent()
   minifyCss(code) {
-    return code.replace(/const\s+css\s*=\s*`([\s\S]*?)`;/, (m, p1) => {
-      try {
-        const min = require('csso')
-          .minify(p1)
-          .css.replace(/\\/g, '\\\\')
-          .replace(/`/g, '\\`');
-        return `const css = \`${min}\`;`;
-      } catch {
-        return m;
-      }
-    });
-  },
-
-  // Optimize inline SVGs
-  optimizeSvg(code) {
-    return code.replace(/<svg[\s\S]*?<\/svg>/g, (svg) => {
-      try {
-        const { optimize } = require('svgo');
-        const res = optimize(svg, {
-          multipass: true,
-          plugins: [
-            {
-              name: 'preset-default',
-              params: { overrides: { removeViewBox: false } },
-            },
-          ],
-        });
-        return (res.error ? svg : res.data)
-          .replace(/\\/g, '\\\\')
-          .replace(/`/g, '\\`');
-      } catch {
-        return svg;
-      }
-    });
-  },
-
-  // Minify HTML strings
-  async minifyHtml(code) {
-    const { minify } = require('html-minifier-terser');
-    const regex = /\.innerHTML\s*=\s*`([\s\S]*?)`;/g;
-    let match,
-      out = code;
-    const replacements = [];
-
-    while ((match = regex.exec(code)) !== null) {
-      if (match[1].trim().startsWith('<svg')) continue;
-      try {
-        const min = await minify(match[1], {
-          collapseWhitespace: true,
-          removeComments: true,
-          quoteCharacter: "'",
-          minifyCSS: true,
-        });
-        replacements.push({
-          start: match.index,
-          end: match.index + match[0].length,
-          txt: match[0].replace(
-            match[1],
-            min.replace(/\\/g, '\\\\').replace(/`/g, '\\`'),
-          ),
-        });
-      } catch (err) {
-        console.error('Failed to minify HTML:', err);
-      }
-    }
-
-    for (let i = replacements.length - 1; i >= 0; i--) {
-      out =
-        out.slice(0, replacements[i].start) +
-        replacements[i].txt +
-        out.slice(replacements[i].end);
-    }
-    return out;
+    return code.replace(
+      /(#getCSSContent\(\)\s*\{\s*return\s*)`([\s\S]*?)`(\s*;)/,
+      (m, prefix, css, suffix) => {
+        try {
+          const min = csso
+            .minify(css)
+            .css.replace(/\\/g, '\\\\')
+            .replace(/`/g, '\\`');
+          return `${prefix}\`${min}\`${suffix}`;
+        } catch {
+          return m;
+        }
+      },
+    );
   },
 };
-
-// --- Plugin ---
 
 function spotlightOptimizer() {
   const banner = getBanner();
@@ -185,12 +112,10 @@ function spotlightOptimizer() {
     name: 'spotlight-optimizer',
     apply: 'build',
     enforce: 'post',
-    async transform(code, id) {
+    transform(code, id) {
       if (!id.endsWith('src/spotlight.js')) return null;
       let out = code;
 
-      // Strip auto-init block from production bundles only when the build
-      // was invoked with `--no-auto-init` or env var.
       if (NO_AUTO_INIT_FLAG) {
         out = out.replace(
           /\/\*__SPOTLIGHT_AUTO_INIT_START__\*\/[\s\S]*?\/\*__SPOTLIGHT_AUTO_INIT_END__\*\//g,
@@ -200,8 +125,6 @@ function spotlightOptimizer() {
 
       out = transformers.shortenIds(out);
       out = transformers.minifyCss(out);
-      out = transformers.optimizeSvg(out);
-      out = await transformers.minifyHtml(out);
       return { code: out, map: null };
     },
     generateBundle(_, bundle) {
@@ -210,9 +133,14 @@ function spotlightOptimizer() {
         const chunk = bundle[fileName];
         if (chunk.type !== 'chunk') return;
 
+        // Avoid assigning undefined to window.Spotlight from IIFE wrapper without exports
+        chunk.code = chunk.code.replace(
+          /^var\s+Spotlight\s*=\s*\(\s*function\s*\(\)\s*\{/,
+          '(function(){',
+        );
+
         if (banner) chunk.code = `${banner}\n${chunk.code}`;
 
-        // Report sizes
         try {
           const buf = Buffer.from(chunk.code);
           const size = (b) => (b ? `${(b / 1024).toFixed(1)} kB` : '0.0 kB');
@@ -243,35 +171,11 @@ function spotlightOptimizer() {
   };
 }
 
-// --- Config ---
-
-const plugins = [spotlightOptimizer()];
-const replace = safeRequire('@rollup/plugin-replace');
-const strip = safeRequire('@rollup/plugin-strip');
-
-if (replace && NO_AUTO_INIT_FLAG) {
-  plugins.push(
-    replace({
-      'process.env.NODE_ENV': JSON.stringify('production'),
-      __SPOTLIGHT_AUTO_INIT__: JSON.stringify(false),
-      preventAssignment: true,
-    }),
-  );
-}
-if (strip)
-  plugins.push(
-    strip({
-      include: 'src/**',
-      functions: ['assert.*', 'debug*'],
-      sourceMap: false,
-    }),
-  );
-
 module.exports = defineConfig({
-  plugins,
+  plugins: [spotlightOptimizer()],
   build: {
     reportCompressedSize: false,
-    lib: { entry: 'src/spotlight.js', name: 'Spotlight', formats: ['iife'] },
+    lib: { entry: 'src/spotlight.js', formats: ['iife'], name: 'Spotlight' },
     minify: 'terser',
     terserOptions: {
       compress: {
@@ -294,6 +198,11 @@ module.exports = defineConfig({
         keep_fnames: false,
       },
     },
-    rollupOptions: { output: { entryFileNames: 'spotlight.min.js' } },
+    rollupOptions: {
+      output: {
+        entryFileNames: 'spotlight.min.js',
+        extend: true,
+      },
+    },
   },
 });

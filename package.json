@@ -2,13 +2,13 @@
   "name": "spotlight-js",
   "version": "1.0.4",
   "description": "Spotlight JS is a tiny, dependency-free image viewer that instantly turns images on any webpage into a polished full-screen gallery. It provides smooth animations, trackpad gestures, touch, keyboard shortcuts and fullscreen support — all wired up automatically with zero configuration.",
-  "main": "index.js",
+  "main": "dist/spotlight.min.js",
   "scripts": {
     "build": "vite build",
     "build:safe": "vite build -c vite.config.safe.js",
     "build:no-auto-init": "node scripts/run-build.js",
     "build:safe:no-auto-init": "node scripts/run-build.js --safe",
-    "lint": "eslint src --ext .js",
+    "lint": "eslint src",
     "format": "prettier --write .",
     "demo": "vite --open /demo/index.html"
   },
