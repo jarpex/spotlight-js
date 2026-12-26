@@ -499,6 +499,7 @@
     minAbsDeltaX: Infinity,
     decayFrames: 0,
     consumedAt: 0,
+    idleDeadline: 0,
     idleTimer: null,
   });
 
@@ -517,6 +518,7 @@
     #pagingPrefetchCache = new Map();
     #pagingPrefetchInFlight = new Map();
     #uiHideTimer = null;
+    #uiHideDeadline = 0;
     #uiHideDelay = UI_HIDE_DELAY;
     #wheelGesture = createEmptyWheelGesture();
     #wheelMode = null;
@@ -2175,14 +2177,25 @@
       g.minAbsDeltaX = Infinity;
       g.decayFrames = 0;
       g.consumedAt = 0;
+      g.idleDeadline = 0;
     }
 
     #scheduleWheelGestureIdle() {
       const g = this.#wheelGesture;
-      g.idleTimer = this.#clearTimer(g.idleTimer);
-      g.idleTimer = this.#addTimer(() => {
+      g.idleDeadline = window.performance.now() + WHEEL_GESTURE_IDLE_MS;
+      if (g.idleTimer !== null) {
+        return;
+      }
+      const onIdleTick = () => {
+        g.idleTimer = null;
+        const remaining = g.idleDeadline - window.performance.now();
+        if (remaining > 0) {
+          g.idleTimer = this.#addTimer(onIdleTick, remaining);
+          return;
+        }
         this.#endWheelGesture();
-      }, WHEEL_GESTURE_IDLE_MS);
+      };
+      g.idleTimer = this.#addTimer(onIdleTick, WHEEL_GESTURE_IDLE_MS);
     }
 
     #markWheelGestureConsumed(sign, absDx, now) {
@@ -2374,7 +2387,7 @@
       const { dx: dDx, dy: dDy } = this.#applyFriction(dx, deltaY);
       this.state.translateX += dDx;
       this.state.translateY += dDy;
-      this.#startRenderLoop();
+      this.#syncRenderStateImmediate();
 
       if (
         this.state.translateY >
@@ -2430,14 +2443,24 @@
     }
 
     #scheduleUiHide() {
-      this.#uiHideTimer = this.#clearTimer(this.#uiHideTimer);
-      this.#uiHideTimer = this.#addTimer(() => {
+      this.#uiHideDeadline = window.performance.now() + this.#uiHideDelay;
+      if (this.#uiHideTimer !== null) {
+        return;
+      }
+      const onUiTick = () => {
+        this.#uiHideTimer = null;
+        const remaining = this.#uiHideDeadline - window.performance.now();
+        if (remaining > 0) {
+          this.#uiHideTimer = this.#addTimer(onUiTick, remaining);
+          return;
+        }
         if (this.#pointerOverUi) {
           this.#scheduleUiHide();
         } else {
           this.#hideUi();
         }
-      }, this.#uiHideDelay);
+      };
+      this.#uiHideTimer = this.#addTimer(onUiTick, this.#uiHideDelay);
     }
 
     #showUiImmediate() {
@@ -3498,10 +3521,58 @@
       state.midY = midY;
     }
 
+    #tryHandoffPanToPaging(state, touch, now, prevTx) {
+      const stepDx = touch.clientX - state.lastX;
+      const stepDy = touch.clientY - state.lastY;
+      if (
+        Math.abs(stepDx) <
+        Math.abs(stepDy) * TOUCH_PAGING_HORIZONTAL_INTENT_RATIO
+      ) {
+        return false;
+      }
+      const canvasRect = this.#getCanvasRect();
+      const limitX = Math.max(
+        0,
+        (this.state.fittedWidth * this.state.scale - canvasRect.width) *
+          CENTER_OFFSET,
+      );
+      const collection = this.collections[this.state.collectionIndex];
+      const maxIndex = collection ? collection.items.length - 1 : 0;
+      const pushRight =
+        stepDx < 0 &&
+        prevTx <= -limitX + ZOOM_EDGE_EPSILON &&
+        this.state.itemIndex < maxIndex;
+      const pushLeft =
+        stepDx > 0 &&
+        prevTx >= limitX - ZOOM_EDGE_EPSILON &&
+        this.state.itemIndex > 0;
+      if (!pushRight && !pushLeft) {
+        return false;
+      }
+      const outgoingZoom = {
+        scale: this.state.scale,
+        translateX: this.state.translateX,
+        translateY: this.state.translateY,
+      };
+      if (!this.#ensureCarouselOpen(this.state.itemIndex, outgoingZoom)) {
+        return false;
+      }
+      state.mode = 'paging';
+      state.startX = touch.clientX;
+      state.startTrackX = 0;
+      state.velocitySamples = [{ x: 0, time: now }];
+      this.#setPhase(PHASE.PAGING_DRAG);
+      return true;
+    }
+
     #applySingleTouchMove(state, touch, now) {
       if (state.mode === 'paging') {
         this.#updateTouchPagingDrag(state, touch, now);
       } else if (state.mode === 'pan') {
+        const prevTx = this.state.translateX;
+        if (this.#tryHandoffPanToPaging(state, touch, now, prevTx)) {
+          return;
+        }
         this.state.translateX += touch.clientX - state.lastX;
         this.state.translateY += touch.clientY - state.lastY;
         this.#constrainAndSync();
@@ -4005,6 +4076,37 @@
       return `inset(${clip.top.toFixed(FLOAT_PRECISION)}% ${clip.right.toFixed(FLOAT_PRECISION)}% ${clip.bottom.toFixed(FLOAT_PRECISION)}% ${clip.left.toFixed(FLOAT_PRECISION)}%${roundPart})`;
     }
 
+    #resolveFrameShape(geom) {
+      if (geom.clip) {
+        return {
+          clipPath: this.#formatClipInset(
+            geom.clip,
+            geom.radiusPx,
+            geom.scaleX,
+            geom.scaleY,
+          ),
+          borderRadius: '',
+        };
+      }
+      if (geom.radiusPx > 0) {
+        const minScale = Math.max(
+          SCALE_EPSILON,
+          Math.min(geom.scaleX, geom.scaleY),
+        );
+        return {
+          clipPath: '',
+          borderRadius: `${(geom.radiusPx / minScale).toFixed(FLOAT_PRECISION)}px`,
+        };
+      }
+      return { clipPath: '', borderRadius: '' };
+    }
+
+    #setStyle(style, prop, value) {
+      if (style[prop] !== value) {
+        style[prop] = value;
+      }
+    }
+
     #applySingleLayerFrame(geom, bgOpacity, imgOpacity) {
       const transform = this.nodes && this.nodes.transform;
       const img = this.nodes && this.nodes.imgNode;
@@ -4014,31 +4116,17 @@
       transform.style.transition = 'none';
       transform.style.transform = `translate3d(${geom.dx}px, ${geom.dy}px, 0) scale(${geom.scaleX}, ${geom.scaleY})`;
       img.style.transition = 'none';
-      img.style.transform = '';
-      if (geom.clip) {
-        img.style.clipPath = this.#formatClipInset(
-          geom.clip,
-          geom.radiusPx,
-          geom.scaleX,
-          geom.scaleY,
-        );
-        img.style.borderRadius = '';
-      } else {
-        img.style.clipPath = '';
-        if (geom.radiusPx > 0) {
-          const minScale = Math.max(
-            SCALE_EPSILON,
-            Math.min(geom.scaleX, geom.scaleY),
-          );
-          img.style.borderRadius = `${(geom.radiusPx / minScale).toFixed(FLOAT_PRECISION)}px`;
-        } else {
-          img.style.borderRadius = '';
-        }
-      }
-      img.style.opacity = String(imgOpacity);
+      this.#setStyle(img.style, 'transform', '');
+      const shape = this.#resolveFrameShape(geom);
+      this.#setStyle(img.style, 'clipPath', shape.clipPath);
+      this.#setStyle(img.style, 'borderRadius', shape.borderRadius);
+      this.#setStyle(img.style, 'opacity', String(imgOpacity));
       if (this.nodes.bg) {
-        this.nodes.bg.style.transition = 'none';
-        this.nodes.bg.style.opacity = String(bgOpacity);
+        const nextBgOpacity = String(bgOpacity);
+        if (this.nodes.bg.style.opacity !== nextBgOpacity) {
+          this.nodes.bg.style.transition = 'none';
+          this.nodes.bg.style.opacity = nextBgOpacity;
+        }
       }
     }
 
@@ -4156,14 +4244,17 @@
     #captureCloseStartState() {
       if (this.#carousel.active) {
         const dominant = this.#getDominantCarouselSlot();
+        const preservedZoom = this.#getPreservedZoomForIndex(
+          dominant.itemIndex,
+        );
         const startX = dominant.offsetPx + this.#carousel.trackX;
         this.#syncMainImageToIndex(dominant.itemIndex);
         this.#hidePagerLayerNow();
         return {
-          dx: startX,
-          dy: 0,
-          scaleX: 1,
-          scaleY: 1,
+          dx: startX + (preservedZoom ? preservedZoom.translateX : 0),
+          dy: preservedZoom ? preservedZoom.translateY : 0,
+          scaleX: preservedZoom ? preservedZoom.scale : 1,
+          scaleY: preservedZoom ? preservedZoom.scale : 1,
           clip: null,
           radiusPx: 0,
           bgOpacity: 1,
@@ -4200,7 +4291,7 @@
           scaleX: s,
           scaleY: s,
           clip: null,
-          radiusPx: this.#currentSwipeRadius * s,
+          radiusPx: this.#currentSwipeRadius,
           bgOpacity: this.#currentSwipeBgOpacity,
           imgOpacity: 1,
         };
@@ -4285,29 +4376,30 @@
         return;
       }
 
+      const targetRect =
+        target && typeof target.getBoundingClientRect === 'function'
+          ? target.getBoundingClientRect()
+          : null;
+      const targetVisible = this.#isRectVisibleInViewport(targetRect);
+      const targetGeom = targetVisible
+        ? this.#resolveThumbGeometry(
+            targetRect,
+            this.#getCanvasRect(false),
+            snapshot,
+          )
+        : null;
+
       const tick = (now) => {
         if (token !== this.#transitionToken || this.#phase !== PHASE.CLOSING) {
           return;
         }
         const t = clamp((now - startTime) / duration, 0, 1);
         const eased = evalSharedBezier(t);
-        const rect =
-          target && typeof target.getBoundingClientRect === 'function'
-            ? target.getBoundingClientRect()
-            : null;
-        const visible = this.#isRectVisibleInViewport(rect);
-        const targetGeom = visible
-          ? this.#resolveThumbGeometry(
-              rect,
-              this.#getCanvasRect(true),
-              snapshot,
-            )
-          : null;
         const frame = this.#interpolateCloseFrame(
           start,
           targetGeom,
           eased,
-          visible,
+          targetVisible,
         );
         this.#applySingleLayerFrame(
           frame.geom,
@@ -4866,7 +4958,7 @@
       if (newScale < prevScale) {
         this.#constrainForZoomOut(prevScale, prevTx, prevTy);
       } else {
-        this.#constrainAndSync();
+        this.#constrainForActiveZoom();
       }
       this.#startRenderLoop();
     }
@@ -5304,7 +5396,7 @@
       #spot-pager-track { position:absolute; inset:0; will-change:transform; transform:translate3d(0px, 0px, 0); }
       .spot-pager-frame { position:absolute; top:0; height:100%; overflow:hidden; background:transparent; display:flex; align-items:center; justify-content:center; z-index:1; }
       .spot-pager-img { width:auto; height:auto; max-width:100%; max-height:100%; object-fit:contain; object-position:center; display:block; user-select:none; -webkit-user-drag:none; pointer-events:none; }
-      #spot-transform { will-change:transform; touch-action:none; transform-origin:center center; cursor:default; }
+      #spot-transform { touch-action:none; transform-origin:center center; cursor:default; }
       #spot-transform img { display:block; width:auto; height:auto; max-width:none; max-height:none; object-fit:contain; user-select:none; -webkit-user-drag:none; pointer-events:auto; }
       #spot-img { image-rendering:auto; }
       .spot-nav { position:absolute; top:50%; transform:translateY(-50%); width:50px; height:50px; border-radius:50%; background:rgba(0,0,0,0.35); color:var(--spot-ui-fg); border:1px solid rgba(255,255,255,0.12); backdrop-filter:blur(6px); box-shadow:var(--spot-shadow); display:flex; align-items:center; justify-content:center; font-size:0; cursor:pointer; pointer-events:auto; opacity:1; visibility:visible; transition:background var(--spot-anim), transform var(--spot-anim), opacity var(--spot-anim), visibility 0s linear 0s; z-index:2147483650; }

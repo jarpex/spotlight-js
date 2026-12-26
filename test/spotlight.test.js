@@ -1198,6 +1198,68 @@ describe('Spotlight JS', () => {
     assert.equal(S.instance.state.itemIndex, 1);
     assert.equal(S.instance.state.scale, 1);
     assert.equal(S.instance.state.translateX, 0);
+
+    // Zooming again and dragging past edge hands off to paging in one continuous gesture.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [
+          { identifier: 6, clientX: 145, clientY: 422 },
+          { identifier: 7, clientX: 245, clientY: 422 },
+        ],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [
+          { identifier: 6, clientX: 95, clientY: 422 },
+          { identifier: 7, clientX: 295, clientY: 422 },
+        ],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 6 }, { identifier: 7 }],
+      }),
+    );
+    env.win._advance(400);
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 8, clientX: 350, clientY: 422 }],
+      }),
+    );
+    // First move hits right edge while panning.
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 8, clientX: 50, clientY: 422 }],
+      }),
+    );
+    assert.equal(nodes.pagerLayer.style.display, 'none');
+    assert.equal(S.instance.state.translateX, -195);
+    // Continuing left in the same gesture seamlessly hands off to paging at trackX=0.
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 8, clientX: 20, clientY: 422 }],
+      }),
+    );
+    assert.equal(nodes.pagerLayer.style.display, 'block');
+    assert.equal(nodes.pagerTrack.style.transform, 'translate3d(0px, 0px, 0)');
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 8, clientX: -120, clientY: 422 }],
+      }),
+    );
+    assert.equal(
+      nodes.pagerTrack.style.transform,
+      'translate3d(-140px, 0px, 0)',
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchcancel', {
+        touches: [],
+        changedTouches: [{ identifier: 8 }],
+      }),
+    );
+    env.win._advance(800);
   });
 
   it('keeps backdrop transparent before open frame and converges zoom-out smoothly on both axes', () => {
