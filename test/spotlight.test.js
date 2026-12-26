@@ -708,13 +708,42 @@ describe('Spotlight JS', () => {
         }),
       );
     }
-    const expectedScale = Math.pow(1.2, 5);
+    const expectedScale = Math.exp(5 * 0.2);
     assert.ok(Math.abs(S.instance.state.scale - expectedScale) < 0.001);
     const expectedTx = Math.max(
       -500 * (expectedScale - 1),
       300 * (1 - expectedScale),
     );
     assert.ok(Math.abs(S.instance.state.translateX - expectedTx) < 0.5);
+
+    // Large positive deltaY (notched mouse ctrl+wheel down) must zoom out safely, never fail.
+    const zoomedScale = S.instance.state.scale;
+    canvas.dispatchEvent(
+      env.makeEvent('wheel', {
+        deltaX: 0,
+        deltaY: 120,
+        deltaMode: 0,
+        ctrlKey: true,
+        clientX: 500,
+        clientY: 400,
+      }),
+    );
+    assert.ok(S.instance.state.scale < zoomedScale);
+    assert.ok(Number.isFinite(S.instance.state.scale));
+
+    // Invalid NaN / Infinity wheel coords must not corrupt state.
+    canvas.dispatchEvent(
+      env.makeEvent('wheel', {
+        deltaX: 0,
+        deltaY: -10,
+        deltaMode: 0,
+        ctrlKey: true,
+        clientX: NaN,
+        clientY: Infinity,
+      }),
+    );
+    assert.ok(Number.isFinite(S.instance.state.translateX));
+    assert.ok(Number.isFinite(S.instance.state.translateY));
 
     S.instance.close();
     env.win._advance(700);
@@ -909,21 +938,70 @@ describe('Spotlight JS', () => {
   });
 
   it('exports window.Spotlight in optimized and no-auto-init builds', () => {
-    execSync('npm run build:no-auto-init', { cwd: ROOT_DIR, stdio: 'ignore' });
-    const noAutoEnv = createMockEnv();
-    const g = noAutoEnv.addGallery();
-    vm.runInContext(fs.readFileSync(DIST_FILE, 'utf8'), noAutoEnv.ctx);
-    g.imgs[0].dispatchEvent(noAutoEnv.makeEvent('click'));
-    assert.equal(noAutoEnv.win.Spotlight.instance, null);
-    noAutoEnv.win.Spotlight.init();
-    g.imgs[0].dispatchEvent(noAutoEnv.makeEvent('click'));
-    assert.equal(noAutoEnv.win.Spotlight.instance.state.open, true);
+    try {
+      execSync('npm run build:no-auto-init', {
+        cwd: ROOT_DIR,
+        stdio: 'ignore',
+      });
+      const noAutoEnv = createMockEnv();
+      const g = noAutoEnv.addGallery();
+      vm.runInContext(fs.readFileSync(DIST_FILE, 'utf8'), noAutoEnv.ctx);
+      g.imgs[0].dispatchEvent(noAutoEnv.makeEvent('click'));
+      assert.equal(noAutoEnv.win.Spotlight.instance, null);
+      noAutoEnv.win.Spotlight.init();
+      g.imgs[0].dispatchEvent(noAutoEnv.makeEvent('click'));
+      assert.equal(noAutoEnv.win.Spotlight.instance.state.open, true);
+    } finally {
+      execSync('npm run build', { cwd: ROOT_DIR, stdio: 'ignore' });
+    }
 
-    execSync('npm run build', { cwd: ROOT_DIR, stdio: 'ignore' });
     const distEnv = createMockEnv();
     distEnv.addGallery();
     vm.runInContext(fs.readFileSync(DIST_FILE, 'utf8'), distEnv.ctx);
     assert.equal(typeof distEnv.win.Spotlight.open, 'function');
     assert.equal(typeof distEnv.win.Spotlight.rescan, 'function');
+  });
+
+  it('ignores zoom keys during opening and preserves zoom on resize', () => {
+    const env = createMockEnv({ width: 1000, height: 800, mac: true });
+    env.addGallery();
+    vm.runInContext(SRC_CODE, env.ctx);
+    const S = env.win.Spotlight;
+    S.open(0, 0);
+    // Still in opening phase before transition completes.
+    env.win._dispatch(
+      'keydown',
+      env.makeEvent('keydown', { key: '=', code: 'Equal' }),
+    );
+    assert.equal(S.instance.state.scale, 1);
+
+    const { nodes } = S.instance;
+    nodes.canvas._rect = {
+      left: 0,
+      top: 0,
+      width: 1000,
+      height: 800,
+      right: 1000,
+      bottom: 800,
+    };
+    env.win._flush(40, 20);
+    env.win._dispatch(
+      'keydown',
+      env.makeEvent('keydown', { key: '=', code: 'Equal' }),
+    );
+    assert.ok(S.instance.state.scale > 1.1);
+    const activeScale = S.instance.state.scale;
+
+    nodes.canvas._rect = {
+      left: 0,
+      top: 0,
+      width: 600,
+      height: 800,
+      right: 600,
+      bottom: 800,
+    };
+    env.win.ResizeObserver.instances.at(-1).trigger();
+    assert.equal(S.instance.state.fittedWidth, 600);
+    assert.equal(S.instance.state.scale, activeScale);
   });
 });

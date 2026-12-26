@@ -54,6 +54,8 @@
   const SCALE_EPSILON = 0.0001;
   const ASPECT_RATIO_EPSILON = 0.02;
   const TRACKPAD_PINCH_SENSITIVITY = 0.01;
+  const MIN_WHEEL_ZOOM_FACTOR = 0.5;
+  const MAX_WHEEL_ZOOM_FACTOR = 2;
   const TWO_FINGERS = 2;
 
   // --- Friction ---
@@ -2266,14 +2268,24 @@
     }
 
     #handleWheelZoom(event, isTrackpad) {
-      if (this.#isPinching) {
+      if (
+        this.#isPinching ||
+        this.#phase === PHASE.CLOSED ||
+        this.#phase === PHASE.OPENING ||
+        this.#phase === PHASE.CLOSING
+      ) {
         return;
       }
       if (event.ctrlKey) {
         if (this.#carousel.active) {
           this.#abortCarouselToAnchor();
         }
-        const factor = 1 + -event.deltaY * TRACKPAD_PINCH_SENSITIVITY;
+        // Exponential scaling keeps zoom-in/out symmetric and avoids <= 0 factors on deltaY >= 100.
+        const factor = clamp(
+          Math.exp(-event.deltaY * TRACKPAD_PINCH_SENSITIVITY),
+          MIN_WHEEL_ZOOM_FACTOR,
+          MAX_WHEEL_ZOOM_FACTOR,
+        );
         this.#zoomAtPoint(factor, event.clientX, event.clientY);
         return;
       }
@@ -2857,12 +2869,26 @@
       const safeSrc = this.#getSafeImageUrl(item.src);
       if (safeSrc) {
         const img = this.nodes.imgNode;
+        const applySyncFit = () => {
+          if (this.#phase !== PHASE.CLOSED && this.nodes) {
+            this.#fitImageToViewport();
+            this.#applyTransform({ immediate: true });
+          }
+        };
+        img.onload = null;
+        img.onerror = null;
+        this.#toggleSvgClass(img, safeSrc);
         if (img.getAttribute('src') !== safeSrc) {
+          img.onload = () => {
+            img.onload = null;
+            applySyncFit();
+          };
           img.src = safeSrc;
         }
-        this.#toggleSvgClass(img, safeSrc);
-        this.#fitImageToViewport();
-        this.#applyTransform({ immediate: true });
+        if (img.complete && img.naturalWidth > 0) {
+          img.onload = null;
+          applySyncFit();
+        }
       }
     }
 
@@ -2972,14 +2998,25 @@
 
       const mainImg = this.nodes.imgNode;
       let done = false;
-      const revealMain = () => {
+      const revealMain = (loaded) => {
         if (done || token !== this.#pagingToken || !this.nodes) {
           return;
         }
         done = true;
         this.#cancelCarouselHide();
-        this.#fitImageToViewport();
-        this.#applyTransform({ immediate: true });
+        if (loaded || (mainImg.complete && mainImg.naturalWidth > 0)) {
+          this.#fitImageToViewport();
+          this.#applyTransform({ immediate: true });
+        } else {
+          // Keep refit hooked if fallback fired before slow image finished loading.
+          mainImg.onload = () => {
+            mainImg.onload = null;
+            if (token === this.#pagingToken && this.#phase === PHASE.IDLE) {
+              this.#fitImageToViewport();
+              this.#applyTransform({ immediate: true });
+            }
+          };
+        }
         mainImg.style.opacity = '1';
         c.hideRafId = requestAnimationFrame(() => {
           c.hideRafId = null;
@@ -2993,20 +3030,23 @@
       mainImg.onerror = null;
       this.#toggleSvgClass(mainImg, safeSrc);
       if (mainImg.getAttribute('src') === safeSrc && mainImg.complete) {
-        revealMain();
+        revealMain(true);
         return;
       }
 
       mainImg.onload = () => {
         mainImg.onload = null;
-        revealMain();
+        revealMain(true);
       };
       mainImg.onerror = () => {
         mainImg.onerror = null;
-        revealMain();
+        revealMain(false);
       };
       mainImg.src = safeSrc;
-      c.hideTimerId = this.#addTimer(revealMain, PAGING_HIDE_FALLBACK_DELAY);
+      c.hideTimerId = this.#addTimer(
+        () => revealMain(false),
+        PAGING_HIDE_FALLBACK_DELAY,
+      );
     }
 
     #canNavigateNow(direction) {
@@ -4580,8 +4620,16 @@
       this.nodes.zoomDisplay.title = `Reset zoom (${pct}%)`;
     }
 
+    #canZoomNow() {
+      return (
+        this.#phase !== PHASE.CLOSED &&
+        this.#phase !== PHASE.OPENING &&
+        this.#phase !== PHASE.CLOSING
+      );
+    }
+
     #zoomBy(factor) {
-      if (!Number.isFinite(factor) || factor <= 0) {
+      if (!this.#canZoomNow() || !Number.isFinite(factor) || factor <= 0) {
         return;
       }
       if (this.#carousel.active) {
@@ -4593,6 +4641,9 @@
     }
 
     #resetZoom() {
+      if (!this.#canZoomNow()) {
+        return;
+      }
       if (this.#carousel.active) {
         this.#abortCarouselToAnchor();
       }
