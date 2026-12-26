@@ -10,123 +10,152 @@
 (() => {
   'use strict';
 
-  // Internal state moved from window to closure for better encapsulation
   let __spotlight_instance = null;
   let __spotlight_debug__ = false;
 
-  // ============================================================================
-  // CONSTANTS
-  // ============================================================================
-  // All magic numbers and configuration values are centralized here for
-  // maintainability. Grouped by functional area.
+  const PHASE = {
+    CLOSED: 'closed',
+    OPENING: 'opening',
+    IDLE: 'idle',
+    PANNING: 'panning',
+    PINCHING: 'pinching',
+    SWIPE_CLOSE: 'swipe-close',
+    PAGING_DRAG: 'paging-drag',
+    PAGING_SETTLE: 'paging-settle',
+    CLOSING: 'closing',
+  };
+
+  const WHEEL_STATE = {
+    IDLE: 'idle',
+    TRACKING: 'tracking',
+    CONSUMED: 'consumed',
+  };
 
   // --- Security ---
-  // Make sure to disable file: and blob: schemes for images if integrating with WebView/Electron to mitigate potential exploits
   const BLOCKED_URL_PROTOCOLS = ['javascript:', 'vbscript:'];
   const SAFE_IMAGE_PROTOCOLS = ['http:', 'https:', 'data:'];
+  const MAX_AUTO_SELECTOR_LENGTH = 200;
 
-  // --- Event Handling ---
-
-  // --- ID Generation ---
-  const ID_BASE = 36; // Base for random ID generation
-  const ID_SLICE_START = 2; // Start index for random ID slicing
-  const ID_SLICE_END = 9; // End index for random ID slicing
+  // --- ID & Attr Helpers ---
+  const ID_BASE = 36;
+  const ID_SLICE_START = 2;
+  const ID_SLICE_END = 9;
+  const ATTR_EVENT_PREFIX_LEN = 2;
 
   // --- Zoom & Scale ---
-  const ZOOM_FACTOR = 1.2; // Factor to zoom in/out by
-  const MAX_SCALE = 8; // Maximum zoom scale
-  const MIN_SCALE = 0.2; // Minimum zoom scale
-  const MIN_SCALE_FIT = 0.05; // Minimum scale when fitting to viewport
-  const PERCENTAGE = 100; // Multiplier for percentage display
-  const CENTER_OFFSET = 0.5; // Center offset for zoom calculation (0.5 = center)
-  const FLOAT_PRECISION = 4; // Decimal precision for computed CSS numeric values
-  const SCALE_EPSILON = 0.0001; // Small epsilon for floating-point scale comparisons
-  const TRACKPAD_PINCH_SENSITIVITY = 0.01; // Base sensitivity for trackpad pinch zoom
+  const ZOOM_FACTOR = 1.2;
+  const MAX_SCALE = 8;
+  const MIN_SCALE = 1;
+  const MIN_PINCH_SCALE = 0.5;
+  const ZOOM_IDLE_EPSILON = 0.02;
+  const PERCENTAGE = 100;
+  const CENTER_OFFSET = 0.5;
+  const FLOAT_PRECISION = 4;
+  const SCALE_EPSILON = 0.0001;
+  const ASPECT_RATIO_EPSILON = 0.02;
+  const TRACKPAD_PINCH_SENSITIVITY = 0.01;
+  const TWO_FINGERS = 2;
 
-  // --- Pinch Gesture ---
-  const PINCH_SENSITIVITY_TOUCH = 1.1; // Sensitivity for touch devices
+  // --- Friction ---
+  const FRICTION_DAMPEN_MIN = 0.01;
+  const FRICTION_EXP_SCALE = 100;
+  const FRICTION_MULTIPLIER = 0.4;
+  const FRICTION_X_MIN = 0.05;
+  const FRICTION_X_MULTIPLIER = 0.6;
+  const FRICTION_X_SCALE = 3;
+  const FRICTION_Y_MAX = 1.5;
 
-  // --- Friction & Damping ---
-  const FRICTION_DAMPEN_MIN = 0.01; // Minimum dampen factor
-  const FRICTION_EXP_SCALE = 100; // Exponential decay scale for vertical friction
-  const FRICTION_MULTIPLIER = 0.4; // Dampening multiplier
-  const FRICTION_X_MIN = 0.05; // Minimum horizontal dampen factor
-  const FRICTION_X_MULTIPLIER = 0.6; // Horizontal dampen multiplier
-  const FRICTION_X_SCALE = 3; // Divisor for horizontal scale (innerWidth / 3)
-  const FRICTION_Y_MAX = 1.5; // Divisor for max Y threshold (innerHeight / 1.5)
+  // --- Touch / Swipe / Tap ---
+  const GESTURE_DEAD_ZONE_PX = 10;
+  const TAP_MAX_DURATION_MS = 300;
+  const TOUCH_PAGING_HORIZONTAL_INTENT_RATIO = 0.85;
+  const SWIPE_DOWN_THRESHOLD = 100;
+  const SWIPE_CLOSE_TRIGGER_MULTIPLIER = 1.5;
+  const SWIPE_CLOSE_MIN_DISTANCE = 20;
+  const SWIPE_CLOSE_VELOCITY_THRESHOLD = 0.5;
+  const SWIPE_CLOSE_UI_PROGRESS_RATIO = 3;
+  const SWIPE_SCALE_REDUCTION_BASE = 0.3;
+  const SWIPE_THUMBNAIL_RADIUS_FALLBACK = 12;
+  const SWIPE_CLOSE_DIVISOR = 150;
+  const CLOSE_FALLBACK_SCALE = 0.92;
+  const CLOSE_DELAY = 220;
 
-  // --- Pan & Swipe (Touch) ---
-  const PAN_THRESHOLD = 0.1; // Threshold for panning vs zooming on touch
-  const SWIPE_TIMEOUT = 500; // Max time for a swipe gesture (ms)
-  const SWIPE_SCALE_THRESHOLD = 0.25; // Max scale deviation to allow swipe navigation
-  const SWIPE_THRESHOLD_PX = 20; // Minimum pixel distance for a swipe
-  const SWIPE_DOWN_THRESHOLD = 100; // Pixels to drag down to close
-  const SWIPE_CLOSE_TRIGGER_MULTIPLIER = 1.5; // Multiplier for early swipe-close threshold
-  const SWIPE_CLOSE_MIN_DISTANCE = 20; // Minimum swipe distance before forcing close
-  const SWIPE_CLOSE_VELOCITY_THRESHOLD = 0.5; // Minimum swipe velocity before forcing close
-  const SWIPE_CLOSE_UI_PROGRESS_RATIO = 3; // Ratio for swipe-close UI fade timing
-  const SWIPE_SCALE_REDUCTION_BASE = 0.3; // Base scale reduction during swipe-close animation
-  const SWIPE_THUMBNAIL_RADIUS_FALLBACK = 12; // Fallback radius for swipe-close thumbnail effect
-  const SWIPE_CLOSE_DIVISOR = 150; // Divisor for swipe-to-close animation progress
-  const MIN_VISIBLE_RATIO = 0.05; // Min visible fraction when panning image
+  // --- Carousel & Spring ---
+  const PAGING_PREFETCH_RADIUS = 2;
+  const PAGING_SPACER_WIDTH = 48;
+  const PAGING_RUBBER_BAND = 0.3;
+  const PAGING_SPRING_STIFFNESS = 450;
+  const PAGING_SPRING_DAMPING = 42.5;
+  const PAGING_SPRING_MASS = 1;
+  const PAGING_SPRING_MAX_FRAME_MS = 34;
+  const PAGING_SPRING_POSITION_EPSILON = 0.5;
+  const PAGING_SPRING_VELOCITY_EPSILON = 25;
+  const PAGING_PROJECTION_SEC = 0.18;
+  const PAGING_COMMIT_RATIO = 0.5;
+  const PAGING_VELOCITY_WINDOW_MS = 140;
+  const PAGING_VELOCITY_MIN_SAMPLE_MS = 16;
+  const PAGING_VELOCITY_MAX_SAMPLES = 8;
+  const PAGING_VELOCITY_MIN_SAMPLES = 2;
+  const PAGING_MAX_RELEASE_VELOCITY = 2.2;
+  const PAGING_HIDE_FALLBACK_DELAY = 120;
+  const SLOT_PREV = 0;
+  const SLOT_CURRENT = 1;
+  const SLOT_NEXT = 2;
 
-  // --- Wheel Interaction ---
-  const SWIPE_DEBOUNCE = 500; // Debounce time for rapid swipes (ms)
-  const WHEEL_RATIO_THRESHOLD = 0.65; // Ratio of X to Y delta for horizontal swipe detection
-  const WHEEL_Y_THRESHOLD = 10; // Max Y delta for horizontal swipe detection
-  const WHEEL_RESET_DELAY = 80; // Delay to reset wheel gesture state (ms)
-  const MOUSE_WHEEL_NAV_DEBOUNCE = 300; // Debounce time for mouse wheel navigation (ms)
-  const MOUSE_WHEEL_NAV_THRESHOLD = 2; // Minimum deltaY to trigger mouse wheel navigation
-  const WHEEL_ACCELERATION_THRESHOLD = 5; // Threshold for wheel acceleration detection
-  const UNLOCK_WHEEL_GAP = 150; // Time gap to unlock wheel mode
-  const TRACKPAD_SWIPE_THRESHOLD = 20; // Pixel threshold for trackpad horizontal swipe
-  const DELTA_THRESHOLD_MIN = 1; // Minimum delta to consider gesture started
-  const DELTA_DIFF_THRESHOLD = 1; // Minimum delta difference for horizontal detection
-
-  // --- WheelEvent Constants ---
-  const DOM_DELTA_PIXEL = 0; // WheelEvent.DOM_DELTA_PIXEL
-  // Standard fixed-step values used by some physical mouse wheels.
-  // `deltaY === 100` is a common fixed vertical step; `wheelDelta === 120` is legacy.
+  // --- Wheel & Trackpad ---
+  const WHEEL_RATIO_THRESHOLD = 0.65;
+  const WHEEL_Y_THRESHOLD = 10;
+  const MOUSE_WHEEL_NAV_DEBOUNCE = 300;
+  const MOUSE_WHEEL_NAV_THRESHOLD = 2;
+  const TRACKPAD_SWIPE_THRESHOLD = 40;
+  const WHEEL_GESTURE_IDLE_MS = 180;
+  const WHEEL_CONSUMED_MIN_MS = 280;
+  const WHEEL_CONSUMED_MIN_DECAY_FRAMES = 3;
+  const WHEEL_CONSUMED_MAX_MIN_DELTA = 6;
+  const WHEEL_CONSUMED_ACCEL_MULTIPLIER = 2.5;
+  const WHEEL_CONSUMED_ACCEL_OFFSET = 10;
+  const WHEEL_REVERSE_MIN_MS = 150;
+  const DELTA_THRESHOLD_MIN = 1;
+  const DELTA_DIFF_THRESHOLD = 1;
+  const DOM_DELTA_PIXEL = 0;
   const MOUSE_WHEEL_DELTA_FIXED = 100;
   const MOUSE_WHEEL_WHEELDELTA_FIXED = 120;
 
-  // --- Input & Calibration ---
-  const INPUT_DETECTION_DELAY = 400; // Delay for input detection (ms)
-  const CALIBRATION_COOLDOWN = 800; // Cooldown after calibration (ms)
-  const CALIBRATION_CLOSE_DELAY = 300; // Delay to close calibration (ms)
-  const CALIBRATION_TARGET = 80; // Target accumulator value for calibration step
+  // --- Calibration ---
+  const INPUT_DETECTION_DELAY = 400;
+  const CALIBRATION_COOLDOWN = 800;
+  const CALIBRATION_CLOSE_DELAY = 300;
+  const CALIBRATION_TARGET = 80;
 
   // --- Animation & UI ---
-  const SLIDE_OFFSET = 60; // Pixel offset for slide animation
-  const SLIDE_IN_DURATION = 650; // Duration of slide-in animation (ms)
-  const SLIDE_IN_OPACITY_DURATION = 400; // Duration of slide-in opacity transition (ms)
-  const SLIDE_SCALE_INITIAL = 0.96; // Initial scale for slide-in animation
-  const SHARED_ELEMENT_TRANSITION_DURATION = 550; // Duration for shared element morphing (ms)
-  const SHARED_ELEMENT_TRANSITION_EASING = 'cubic-bezier(0.32, 0.72, 0, 1)';
-  const UI_TRANSITION_FALLBACK_DELAY = 600; // Fallback delay for UI transition completion (ms)
-  const CLOSE_SCROLL_LOCK_IDLE_DELAY = 100; // Idle delay before releasing post-close scroll lock (ms)
-  const CLOSE_SCROLL_LOCK_MAX_DURATION = 2000; // Maximum duration for post-close scroll lock (ms)
-  const CLOSE_DELAY = 220; // Delay before removing overlay from DOM after close (ms)
-  const UI_HIDE_DELAY = 1500; // Delay before hiding UI after inactivity (ms)
-  const WEAKREF_CLEANUP_INTERVAL = 30000; // 30 seconds in ms
-
-  // --- Error Tracking ---
-  const MAX_CAUGHT_ERRORS = 200; // Maximum number of caught errors to retain
+  const SHARED_ELEMENT_TRANSITION_DURATION = 550;
+  const BEZIER_X1 = 0.32;
+  const BEZIER_Y1 = 0.72;
+  const BEZIER_X2 = 0;
+  const BEZIER_Y2 = 1;
+  const BEZIER_EPSILON = 0.001;
+  const BEZIER_MAX_ITER = 8;
+  const BEZIER_COEFF_THREE = 3;
+  const BEZIER_COEFF_TWO = 2;
+  const CLOSE_SCROLL_LOCK_IDLE_DELAY = 100;
+  const CLOSE_SCROLL_LOCK_MAX_DURATION = 2000;
+  const UI_HIDE_DELAY = 1500;
+  const WEAKREF_CLEANUP_INTERVAL = 30000;
 
   // --- Render Loop ---
-  const CONVERGENCE_SCALE = 0.001; // Convergence threshold for scale animation
-  const CONVERGENCE_TRANSLATE = 0.1; // Convergence threshold for translate animation
-  const CURSOR_SCALE_THRESHOLD = 0.02; // Threshold for changing cursor to grab
-  const LERP_DECAY = 15; // Time-based lerp decay factor (higher = snappier)
-  const MAX_FRAME_DT = 60; // Max frame delta time to prevent jumps (ms)
-  const MS_PER_SECOND = 1000; // Milliseconds per second
+  const CONVERGENCE_SCALE = 0.001;
+  const CONVERGENCE_TRANSLATE = 0.1;
+  const LERP_DECAY = 15;
+  const MAX_FRAME_DT = 60;
+  const MS_PER_SECOND = 1000;
 
-  // --- Storage Keys ---
+  // --- Error Tracking ---
+  const MAX_CAUGHT_ERRORS = 200;
+
+  // --- Storage & Accessibility ---
   const LS_KEY_NATURAL = 'spotlight-natural-scrolling';
-
-  // --- Accessibility ---
-  const ANNOUNCE_CLEAR_DELAY = 1000; // Delay to clear live announcements (ms)
-  const COMPLETION_ANNOUNCE_OFFSET = 200; // Additional delay for completion message
+  const ANNOUNCE_CLEAR_DELAY = 1000;
+  const COMPLETION_ANNOUNCE_OFFSET = 200;
 
   // --- CSS Classes ---
   const CLASS_UI_HIDDEN = 'spot-ui-hidden';
@@ -134,15 +163,10 @@
   const CLASS_NAV_HIDDEN = 'spot-nav-hidden';
   const CLASS_OPEN = 'spot-open';
 
-  // ============================================================================
-  // CONFIGURATION
-  // ============================================================================
   const DEFAULT_CONFIG = {
     cspNonce: null,
     allowLocalFiles: false,
-    // Hard limit to prevent memory abuse from massive inline payloads.
     maxDataUrlLength: 2_000_000,
-    // Restrict inline data:image MIME types to common safe formats.
     allowedDataImageMimeTypes: [
       'image/png',
       'image/jpeg',
@@ -151,22 +175,115 @@
       'image/gif',
       'image/avif',
     ],
-    // Optional hook to surface internal errors in production monitoring.
     onError: null,
-    // Limit auto-init click delegation scope to gallery roots.
     autoInitRootSelector: 'article, .gallery',
   };
 
-  // ============================================================================
-  // UTILITY FUNCTIONS
-  // ============================================================================
+  let __spotlight_config = { ...DEFAULT_CONFIG };
 
-  /**
-   * Query selector shorthand that returns an array of elements.
-   * @param {string} sel - CSS selector
-   * @param {Element|Document} root - Root element to search from
-   * @returns {Element[]} Array of matching elements
-   */
+  const getConfig = () => {
+    const raw =
+      __spotlight_config && typeof __spotlight_config === 'object'
+        ? __spotlight_config
+        : {};
+    const allowList =
+      Array.isArray(raw.allowedDataImageMimeTypes) &&
+      raw.allowedDataImageMimeTypes.length > 0
+        ? raw.allowedDataImageMimeTypes
+        : DEFAULT_CONFIG.allowedDataImageMimeTypes;
+    return {
+      ...DEFAULT_CONFIG,
+      ...raw,
+      maxDataUrlLength:
+        raw.maxDataUrlLength === undefined || raw.maxDataUrlLength === null
+          ? DEFAULT_CONFIG.maxDataUrlLength
+          : raw.maxDataUrlLength,
+      allowedDataImageMimeTypes: allowList,
+    };
+  };
+
+  const getAutoRootSelector = () => {
+    const config = getConfig();
+    let sel = String(config.autoInitRootSelector || '').trim();
+    if (!sel || sel.length > MAX_AUTO_SELECTOR_LENGTH || sel === '*') {
+      sel = DEFAULT_CONFIG.autoInitRootSelector;
+    }
+    return sel;
+  };
+
+  const matchesSelectorSafe = (el, selector) => {
+    if (!el || typeof el.matches !== 'function') {
+      return false;
+    }
+    try {
+      return el.matches(selector);
+    } catch {
+      try {
+        return el.matches(DEFAULT_CONFIG.autoInitRootSelector);
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  const closestSelectorSafe = (el, selector) => {
+    if (!el || typeof el.closest !== 'function') {
+      return null;
+    }
+    try {
+      return el.closest(selector);
+    } catch {
+      try {
+        return el.closest(DEFAULT_CONFIG.autoInitRootSelector);
+      } catch {
+        return null;
+      }
+    }
+  };
+
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+  const lerp = (from, to, t) => from + (to - from) * t;
+
+  const prefersReducedMotion = () =>
+    Boolean(
+      typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    );
+
+  // Evaluates cubic-bezier(BEZIER_X1, BEZIER_Y1, BEZIER_X2, BEZIER_Y2).
+  const evalSharedBezier = (x) => {
+    if (x <= 0) {
+      return 0;
+    }
+    if (x >= 1) {
+      return 1;
+    }
+    const cx = BEZIER_COEFF_THREE * BEZIER_X1;
+    const bx =
+      BEZIER_COEFF_THREE * (BEZIER_X2 - BEZIER_X1) - cx;
+    const ax = 1 - cx - bx;
+    const cy = BEZIER_COEFF_THREE * BEZIER_Y1;
+    const by =
+      BEZIER_COEFF_THREE * (BEZIER_Y2 - BEZIER_Y1) - cy;
+    const ay = 1 - cy - by;
+
+    let t = x;
+    for (let i = 0; i < BEZIER_MAX_ITER; i++) {
+      const sampleX = ((ax * t + bx) * t + cx) * t;
+      const err = sampleX - x;
+      if (Math.abs(err) < BEZIER_EPSILON) {
+        break;
+      }
+      const dx = (BEZIER_COEFF_THREE * ax * t + BEZIER_COEFF_TWO * bx) * t + cx;
+      if (Math.abs(dx) < SCALE_EPSILON) {
+        break;
+      }
+      t = clamp(t - err / dx, 0, 1);
+    }
+    return ((ay * t + by) * t + cy) * t;
+  };
+
   const $$ = (sel, root = document) => {
     try {
       return Array.from(root.querySelectorAll(sel));
@@ -175,52 +292,37 @@
     }
   };
 
-  /**
-   * Creates a DOM element with the specified attributes and children.
-   * Supports special handling for 'style', 'on*' event handlers, and 'dataset'.
-   * @param {string} tag - HTML tag name
-   * @param {Object} attrs - Attributes to set on the element
-   * @param {Array<string|Element>} children - Child nodes to append
-   * @returns {Element} The created element
-   */
+  const isUnsafeProp = (key) =>
+    key === '__proto__' || key === 'constructor' || key === 'prototype';
+
+  const applyElementAttr = (el, k, v) => {
+    if (isUnsafeProp(k)) {
+      return;
+    }
+    if (k === 'style' && v && typeof v === 'object') {
+      Object.entries(v).forEach(([sk, sv]) => {
+        if (!isUnsafeProp(sk)) {
+          el.style[sk] = sv;
+        }
+      });
+    } else if (k.startsWith('on')) {
+      if (typeof v === 'function') {
+        el.addEventListener(k.slice(ATTR_EVENT_PREFIX_LEN), v);
+      }
+    } else if (k === 'dataset' && v && typeof v === 'object') {
+      Object.entries(v).forEach(([dk, dv]) => {
+        if (!isUnsafeProp(dk)) {
+          el.dataset[dk] = dv;
+        }
+      });
+    } else {
+      el.setAttribute(k, v);
+    }
+  };
+
   const create = (tag, attrs = {}, children = []) => {
     const el = document.createElement(tag);
-    Object.entries(attrs).forEach(([k, v]) => {
-      // Security: Protect against Prototype Pollution
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
-        return;
-      }
-
-      if (k === 'style' && v && typeof v === 'object') {
-        Object.entries(v).forEach(([sk, sv]) => {
-          if (
-            sk !== '__proto__' &&
-            sk !== 'constructor' &&
-            sk !== 'prototype'
-          ) {
-            el.style[sk] = sv;
-          }
-        });
-      } else if (k.startsWith('on')) {
-        // Only allow function handlers. String handlers (onclick="...") are blocked.
-        if (typeof v === 'function') {
-          // eslint-disable-next-line no-magic-numbers
-          el.addEventListener(k.slice(2), v);
-        }
-      } else if (k === 'dataset' && v && typeof v === 'object') {
-        Object.entries(v).forEach(([dk, dv]) => {
-          if (
-            dk !== '__proto__' &&
-            dk !== 'constructor' &&
-            dk !== 'prototype'
-          ) {
-            el.dataset[dk] = dv;
-          }
-        });
-      } else {
-        el.setAttribute(k, v);
-      }
-    });
+    Object.entries(attrs).forEach(([k, v]) => applyElementAttr(el, k, v));
     children.forEach((c) =>
       typeof c === 'string'
         ? el.appendChild(document.createTextNode(c))
@@ -231,12 +333,6 @@
 
   const _iconCache = {};
 
-  /**
-   * Helper to create an SVG icon element using createElementNS.
-   * @param {string[]} paths - Array of path 'd' attributes
-   * @param {string} className - Additional CSS classes
-   * @returns {Element} SVG element
-   */
   const createIcon = (paths, className = '') => {
     const key = paths.join('') + className;
     if (_iconCache[key]) {
@@ -265,7 +361,6 @@
       );
     }
 
-    // Default Tabler background path
     const bg = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     bg.setAttribute('stroke', 'none');
     bg.setAttribute('d', 'M0 0h24v24H0z');
@@ -284,10 +379,6 @@
     _iconCache[key] = svg;
     return svg.cloneNode(true);
   };
-
-  // ============================================================================
-  // SVG ICONS
-  // ============================================================================
 
   const PATHS_MAXIMIZE = [
     'M16 4l4 0l0 4',
@@ -324,43 +415,58 @@
   ];
   const PATHS_CLOSE = ['M18 6l-12 12', 'M6 6l12 12'];
 
-  // ============================================================================
-  // SPOTLIGHT CLASS
-  // ============================================================================
+  const createEmptyCarouselState = () => ({
+    active: false,
+    anchorIndex: 0,
+    trackX: 0,
+    velocityX: 0,
+    targetOffsetSlots: 0,
+    frameWidth: 0,
+    step: 0,
+    slots: [],
+    hideRafId: null,
+    hideTimerId: null,
+  });
 
-  /**
-   * Spotlight - A lightweight, dependency-free image gallery viewer.
-   *
-   * Features:
-   * - Automatic collection detection from <article> and .gallery containers
-   * - Smooth animations with time-based interpolation
-   * - Touch, mouse, and trackpad gesture support
-   * - Pinch-to-zoom and pan functionality
-   * - Keyboard navigation and accessibility support
-   * - Fullscreen mode
-   *
-   * @class
-   */
+  const createEmptyWheelGesture = () => ({
+    state: WHEEL_STATE.IDLE,
+    accumX: 0,
+    reverseAccumX: 0,
+    consumedSign: 0,
+    lastAbsDeltaX: 0,
+    minAbsDeltaX: Infinity,
+    decayFrames: 0,
+    consumedAt: 0,
+    idleTimer: null,
+  });
+
   class Spotlight {
+    #phase = PHASE.CLOSED;
     #rafId = null;
     #renderActive = false;
+    #transitionRafId = null;
+    #transitionToken = 0;
+    #openAnimState = null;
+    #pagingRafId = null;
+    #pagingToken = 0;
+    #carousel = createEmptyCarouselState();
+    #pagingPrefetchCache = new Map();
+    #pagingPrefetchInFlight = new Map();
     #uiHideTimer = null;
     #uiHideDelay = UI_HIDE_DELAY;
-    #wheelSwipeAccum = 0;
+    #wheelGesture = createEmptyWheelGesture();
     #wheelSwipeTimer = null;
-    #wheelMode = null; // 'swipe' | 'zoom'
-    #lastSwipeNavTime = 0; // Timestamp of last horizontal swipe navigation
-    #lastWheelEventTime = 0; // Timestamp of last wheel event (for inertia detection)
-    #lastWheelDeltaX = 0; // Magnitude of last wheel delta X (for acceleration detection)
-    #lastMouseWheelNav = 0; // Timestamp of last mouse wheel navigation
-    #swipeModeLocked = false; // True during debounce after navigation
-    #trackpadSwipeToClose = false; // Flag for trackpad swipe to close gesture
-    #pendingSlideDir = 0;
+    #wheelMode = null;
+    #lastMouseWheelNav = 0;
+    #trackpadSwipeToClose = false;
     #dragPointerId = null;
     #dragLast = { x: 0, y: 0, time: 0 };
     #dragStart = null;
     #dragVelocity = { y: 0 };
+    #touchState = null;
+    #activeTouchCount = 0;
     #isPinching = false;
+    #gestureLastScale = 1;
     #caughtErrors = [];
     #abortController = null;
     #lastTouchTime = 0;
@@ -372,82 +478,57 @@
     #calibrationFocusable = null;
     #pointerOverUi = false;
     #pointerOverUiCount = 0;
-    #isVerticalSwipe = false;
-    #swipeIntent = false;
     #lastSwipeCloseTime = 0;
-    #transitionCleanupFn = null;
     #lastRenderTime = 0;
     #resizeObserver = null;
-    #baseRectCache = null;
     #canvasRectCache = null;
     #lastFocused = null;
     #activeThumbnail = null;
     #openThumbnailSnapshot = null;
-    #openTransitionInProgress = false;
-    #deferOverflowUnlockOnClose = false;
-    #closeFlybackState = null;
-    #closeFlybackSyncRaf = null;
-    #closeFlybackCompletionTimer = null;
-    #uiShowTimer = null;
+    #inertiaBlockActive = false;
+    #inertiaCleanup = null;
     #scannedImages = new WeakSet();
     #attachedListeners = new WeakMap();
-    #trackedElements = new Set(); // Store WeakRef<Element> for cleanup
+    #trackedElements = new Set();
     #managedListeners = [];
     #observer = null;
     #fadeableNodesCache = null;
     #pendingTimers = new Set();
     #weakRefCleanupTimer = null;
-    #cssInjected = false;
+    #currentSwipeRadius = 0;
+    #currentSwipeBgOpacity = 1;
 
-    #addTimer(callback, delay) {
-      const id = setTimeout(() => {
-        this.#pendingTimers.delete(id);
-        if (this.overlay) {
-          callback();
-        }
-      }, delay);
-      this.#pendingTimers.add(id);
-      return id;
-    }
-
-    /**
-     * Creates a new Spotlight instance.
-     * Initializes state, detects input methods, injects styles, and creates the overlay.
-     */
     constructor() {
-      this.collections = []; // {id, container, items: [{src, el}], title?}
+      this.collections = [];
       this.overlay = null;
       this.state = {
         open: false,
         collectionIndex: 0,
         itemIndex: 0,
-        scale: 1,
-        baseScale: 1,
+        scale: MIN_SCALE,
+        baseScale: MIN_SCALE,
+        fittedWidth: 1,
+        fittedHeight: 1,
         translateX: 0,
         translateY: 0,
         fullscreen: false,
       };
-
       this.renderState = {
-        scale: 1,
+        scale: MIN_SCALE,
         translateX: 0,
         translateY: 0,
       };
-
       this.pointers = new Map();
-      // Debug mode: allow console output for debugging if enabled
       this.debug = Boolean(__spotlight_debug__);
 
       if (typeof AbortController === 'function') {
         this.#abortController = new AbortController();
       }
 
-      // Input modality detection
-      this.#hasTrackpad =
-        (document.body && document.body.classList.contains('using-trackpad')) ||
-        false;
+      this.#hasTrackpad = Boolean(
+        document.body && document.body.classList.contains('using-trackpad'),
+      );
 
-      // Trackpad Inversion
       try {
         const storedNatural = window.localStorage.getItem(LS_KEY_NATURAL);
         this.invertedScroll = storedNatural === 'true';
@@ -461,16 +542,71 @@
       this.calibrationSource = null;
 
       this.#checkCSP();
-
       this.#init();
-
-      // Start scheduled cleanup for expired WeakRefs
       this.#scheduleWeakRefCleanup();
     }
 
-    /**
-     * @internal — exposed for window.Spotlight API; not part of the public contract.
-     */
+    #addTimer(callback, delay) {
+      const id = setTimeout(() => {
+        this.#pendingTimers.delete(id);
+        if (this.overlay) {
+          callback();
+        }
+      }, delay);
+      this.#pendingTimers.add(id);
+      return id;
+    }
+
+    #clearTimer(id) {
+      if (id !== null && id !== undefined) {
+        clearTimeout(id);
+        this.#pendingTimers.delete(id);
+      }
+      return null;
+    }
+
+    #setPhase(nextPhase) {
+      this.#phase = nextPhase;
+      this.state.open =
+        nextPhase !== PHASE.CLOSED && nextPhase !== PHASE.CLOSING;
+    }
+
+    #cancelActiveMotion() {
+      if (this.#rafId !== null) {
+        cancelAnimationFrame(this.#rafId);
+        this.#rafId = null;
+      }
+      this.#renderActive = false;
+
+      this.#transitionToken += 1;
+      if (this.#transitionRafId !== null) {
+        cancelAnimationFrame(this.#transitionRafId);
+        this.#transitionRafId = null;
+      }
+      this.#openAnimState = null;
+
+      this.#pagingToken += 1;
+      if (this.#pagingRafId !== null) {
+        cancelAnimationFrame(this.#pagingRafId);
+        this.#pagingRafId = null;
+      }
+      this.#cancelCarouselHide();
+    }
+
+    #resetInteractionPointers() {
+      this.pointers.clear();
+      this.#isPinching = false;
+      this.#dragPointerId = null;
+      this.#touchState = null;
+      this.#dragStart = null;
+      this.#dragVelocity = { y: 0 };
+      this.#trackpadSwipeToClose = false;
+    }
+
+    #getConfig() {
+      return getConfig();
+    }
+
     _reportError(op, err) {
       try {
         if (this.#caughtErrors.length >= MAX_CAUGHT_ERRORS) {
@@ -478,9 +614,8 @@
         }
         this.#caughtErrors.push({ op, err, time: Date.now() });
       } catch (e) {
-        // If the array is not writable for some reason, fall back to noop
         if (this.debug && globalThis.console && globalThis.console.error) {
-          globalThis.console.error(`[Spotlight] Failed to capture error:`, e);
+          globalThis.console.error('[Spotlight] Failed to capture error:', e);
         }
       }
       if (
@@ -494,17 +629,9 @@
       this.#notifyErrorHook(op, err);
     }
 
-    /**
-     * Notifies the configured error hook (optional production telemetry).
-     * @param {string} op - Operation name
-     * @param {Error} err - Error object
-     * @private
-     */
     #notifyErrorHook(op, err) {
-      // Optional escalation hook for production telemetry.
       try {
-        const config =
-          (window.Spotlight && window.Spotlight.config) || DEFAULT_CONFIG;
+        const config = this.#getConfig();
         if (typeof config.onError === 'function') {
           config.onError({ op, err, time: Date.now() });
         }
@@ -513,16 +640,10 @@
       }
     }
 
-    /**
-     * @internal — exposed for window.Spotlight API; not part of the public contract.
-     */
     _getCapturedErrors() {
       return Array.from(this.#caughtErrors || []);
     }
 
-    /**
-     * @internal — exposed for window.Spotlight API; not part of the public contract.
-     */
     _clearCapturedErrors() {
       this.#caughtErrors = [];
     }
@@ -538,10 +659,7 @@
       if (!target || typeof target.addEventListener !== 'function') {
         return;
       }
-
-      const listenerOptions = this.#getListenerOptions(options);
-      target.addEventListener(type, handler, listenerOptions);
-
+      target.addEventListener(type, handler, this.#getListenerOptions(options));
       if (!this.#abortController) {
         this.#managedListeners.push({ target, type, handler, options });
       }
@@ -551,7 +669,6 @@
       if (!this.#managedListeners.length) {
         return;
       }
-
       const listeners = this.#managedListeners;
       this.#managedListeners = [];
       listeners.forEach(({ target, type, handler, options }) => {
@@ -595,7 +712,7 @@
       if (!target || target.nodeType !== Node.ELEMENT_NODE) {
         return false;
       }
-      const el = /** @type {Element} */ (target);
+      const el = target;
       if (el.isContentEditable) {
         return true;
       }
@@ -603,13 +720,6 @@
       return tag === 'input' || tag === 'textarea' || tag === 'select';
     }
 
-    /**
-     * Validates and normalizes an image URL candidate.
-     * Relative paths are allowed, absolute URLs are protocol-checked.
-     * @param {string} rawUrl - The raw URL string to validate
-     * @returns {string|null} Sanitized URL or null if invalid
-     * @private
-     */
     #getSafeImageUrl(rawUrl) {
       if (typeof rawUrl !== 'string') {
         return null;
@@ -618,16 +728,10 @@
       if (!candidate) {
         return null;
       }
-      // Handle simple cases (relative paths or data URIs)
       const isAbsolute = candidate.includes('://');
       const isData = candidate.toLowerCase().startsWith('data:');
-      if (!isAbsolute && !isData) {
-        // If it looks like a protocol but doesn't have :// (e.g., javascript:)
-        if (/^[a-z][a-z0-9+.-]*:/i.test(candidate)) {
-          // Fall through to full URL validation
-        } else {
-          return candidate; // Assume relative path
-        }
+      if (!isAbsolute && !isData && !/^[a-z][a-z0-9+.-]*:/i.test(candidate)) {
+        return candidate;
       }
       try {
         const url = new window.URL(candidate, window.location.href);
@@ -638,21 +742,13 @@
       }
     }
 
-    /**
-     * Validates URL protocol against allowed/blocked lists.
-     * @param {URL} url - URL object to validate
-     * @returns {string|null} Validated URL or null if blocked
-     * @private
-     */
     #validateUrlProtocol(url) {
       const protocol = (url.protocol || '').toLowerCase();
       if (BLOCKED_URL_PROTOCOLS.includes(protocol)) {
         return null;
       }
-      const config =
-        (window.Spotlight && window.Spotlight.config) || DEFAULT_CONFIG;
-      const isLocal = protocol === 'file:' || protocol === 'blob:';
-      if (isLocal) {
+      const config = this.#getConfig();
+      if (protocol === 'file:' || protocol === 'blob:') {
         return config.allowLocalFiles ? url.href : null;
       }
       if (protocol === 'data:') {
@@ -661,17 +757,10 @@
       return SAFE_IMAGE_PROTOCOLS.includes(protocol) ? url.href : null;
     }
 
-    /**
-     * Applies DoS guards for data:image URLs by MIME whitelist and length limit.
-     * @param {string} dataUrl
-     * @param {typeof DEFAULT_CONFIG} config
-     * @returns {boolean}
-     */
     #isAllowedDataImageUrl(dataUrl, config) {
       if (typeof dataUrl !== 'string') {
         return false;
       }
-
       const maxLen = Number(config.maxDataUrlLength);
       if (Number.isFinite(maxLen) && maxLen > 0 && dataUrl.length > maxLen) {
         this._reportError(
@@ -692,7 +781,6 @@
       const allowList = Array.isArray(config.allowedDataImageMimeTypes)
         ? config.allowedDataImageMimeTypes.map((m) => String(m).toLowerCase())
         : [];
-
       if (allowList.length > 0 && !allowList.includes(mime)) {
         this._reportError(
           'dataUrl.mime',
@@ -700,22 +788,14 @@
         );
         return false;
       }
-
       return true;
     }
 
-    /**
-     * Checks whether an image belongs to the current collection container,
-     * excluding images nested inside child article/.gallery containers.
-     * @param {Element} img
-     * @param {Element} container
-     * @returns {boolean}
-     */
     #isImageInContainer(img, container) {
+      const selector = getAutoRootSelector();
       let node = img.parentElement;
       while (node && node !== container) {
-        const tag = (node.tagName || '').toLowerCase();
-        if (tag === 'article' || node.classList.contains('gallery')) {
+        if (matchesSelectorSafe(node, selector)) {
           return false;
         }
         node = node.parentElement;
@@ -760,50 +840,27 @@
       );
     }
 
-    #trackpadResetTimer = null;
-
     #determineWheelSource(event) {
       if (!event) {
         return this.#wheelSource || 'mouse';
       }
-
-      // Guard against synthetic events fired while touching the screen.
       const now = window.performance.now();
-      if (now - (this.#lastTouchTime || 0) < INPUT_DETECTION_DELAY) {
+      if (now - this.#lastTouchTime < INPUT_DETECTION_DELAY) {
         return this.#wheelSource || 'mouse';
       }
-
-      // If we are currently processing a vertical trackpad swipe-to-close,
-      // lock the input source to trackpad so trailing fractional inertia
-      // doesn't mistakenly switch to mouse mode and trigger navigation.
-      if (this.#trackpadSwipeToClose || this.#isVerticalSwipe) {
+      if (this.#trackpadSwipeToClose || this.#phase === PHASE.SWIPE_CLOSE) {
         return 'trackpad';
       }
 
       const isTrackpad = this.#isTrackpadWheel(event);
       const source = isTrackpad ? 'trackpad' : 'mouse';
-
       if (isTrackpad) {
         this.#hasTrackpad = true;
-        if (this.#trackpadResetTimer !== null) {
-          clearTimeout(this.#trackpadResetTimer);
-        }
-        this.#trackpadResetTimer = setTimeout(() => {
-          this.#hasTrackpad = false;
-          this.#wheelSource = 'mouse';
-          this.#setInputMode('mouse');
-          // eslint-disable-next-line no-magic-numbers
-        }, 2000);
       }
-
-      // Only update mode if it actually changed, allowing seamless switching
-      // between mouse and trackpad on the fly for hybrid setups.
       if (source !== this.#wheelSource) {
         this.#setInputMode(source);
       }
-
       this.#wheelSource = source;
-
       return source;
     }
 
@@ -833,22 +890,28 @@
       if (!event) {
         return false;
       }
+      const {
+        deltaX: eDeltaX,
+        deltaY: eDeltaY,
+        deltaMode: eDeltaMode,
+        wheelDelta,
+      } = event;
 
-      const { deltaY: eDeltaY, deltaMode: eDeltaMode, wheelDelta } = event;
-
-      // Quick exit: ignore events with no vertical movement
-      if (eDeltaY === 0) {
+      if (eDeltaX === 0 && eDeltaY === 0) {
         return false;
       }
-
-      const absY = Math.abs(eDeltaY);
-
-      // 1. Line or Page modes are exclusive to physical mice (Windows/Linux fallbacks)
       if (typeof eDeltaMode === 'number' && eDeltaMode !== DOM_DELTA_PIXEL) {
         return false;
       }
+      // macOS Safari emits horizontal two-finger trackpad swipes as DOM_DELTA_PIXEL with deltaY === 0.
+      if (eDeltaY === 0) {
+        return Math.abs(eDeltaX) > 0;
+      }
+      return this.#isVerticalTrackpadWheel(eDeltaY, wheelDelta);
+    }
 
-      // 2. Filter out standard fixed-step mouse wheels (typically fixed-step deltas)
+    #isVerticalTrackpadWheel(deltaY, wheelDelta) {
+      const absY = Math.abs(deltaY);
       const absWheelDelta = Math.abs(wheelDelta || 0);
       if (
         absY === MOUSE_WHEEL_DELTA_FIXED ||
@@ -856,16 +919,9 @@
       ) {
         return false;
       }
-
-      // 3. macOS Specific Logic:
-      // In our tests, Mac trackpads always produce clean integers (1, 2, 5...),
-      // while Apple/Magic mice produce noisy floats (4.0002..., 12.44...) due to acceleration.
       if (this.#isPlatformMac()) {
-        return Number.isInteger(eDeltaY) && absY > 0;
+        return Number.isInteger(deltaY) && absY > 0;
       }
-
-      // 4. Universal Fallback (Windows Precision Touchpads / Linux):
-      // Small or fractional steps (< fixed mouse wheel step) typically indicate trackpad gliding or inertia.
       return absY < MOUSE_WHEEL_DELTA_FIXED;
     }
 
@@ -873,27 +929,21 @@
       if (!this.needsCalibration || this.calibrationActive) {
         return;
       }
-
-      const trigger = () => {
-        this.#showCalibration('trackpad');
-      };
-
       if (
         this.#hasTrackpad ||
-        document.body.classList.contains('using-trackpad')
+        (document.body && document.body.classList.contains('using-trackpad'))
       ) {
-        trigger();
+        this.#showCalibration('trackpad');
         return;
       }
 
       const waitForTrackpad = (e) => {
-        const source = this.#determineWheelSource(e);
-        if (source !== 'trackpad') {
+        if (this.#determineWheelSource(e) !== 'trackpad') {
           return;
         }
         window.removeEventListener('wheel', waitForTrackpad);
         this.#pendingCalibrationListener = null;
-        trigger();
+        this.#showCalibration('trackpad');
       };
 
       this.#addManagedListener(window, 'wheel', waitForTrackpad, {
@@ -906,7 +956,6 @@
       if (source !== 'trackpad' || this.calibrationActive) {
         return;
       }
-
       if (this.#pendingCalibrationListener) {
         window.removeEventListener('wheel', this.#pendingCalibrationListener);
         this.#pendingCalibrationListener = null;
@@ -927,14 +976,12 @@
         tabindex: '-1',
       });
       const content = create('div', { class: 'spot-calibration-content' });
-
       const title = create('h3', { id: 'spot-calibration-title' }, [
         'Trackpad Setup',
       ]);
       const text = create('p', { id: 'spot-calibration-text' }, [
         'Swipe two fingers down to set scroll direction',
       ]);
-
       const animContainer = create('div', { class: 'trackpad-container' }, [
         create('div', { class: 'trackpad' }, [
           create('div', {
@@ -947,30 +994,13 @@
           }),
         ]),
       ]);
-
       const progressBar = create('div', { class: 'spot-progress-bar' });
-      // Remove aria-live to prevent frequent updates from flooding screen readers;
-      // announce distributed messages using the global live region.
       const progressValue = create('div', {
         class: 'spot-progress-value',
         'aria-hidden': 'true',
       });
       progressBar.appendChild(progressValue);
 
-      content.appendChild(title);
-      content.appendChild(text);
-      content.appendChild(animContainer);
-      content.appendChild(progressBar);
-      cal.appendChild(content);
-
-      this.nodes.shell.appendChild(cal);
-      this.nodes.calibration = cal;
-      this.nodes.calibrationProgress = progressValue;
-      this.nodes.calibrationText = text;
-
-      // Focus handling: trap focus inside the calibration dialog and allow keyboard escape to close
-      this.#lastFocusedBeforeCalibration = document.activeElement;
-      // Add a skip/close button for keyboard users
       const skipBtn = create(
         'button',
         {
@@ -980,78 +1010,89 @@
         },
         ['Skip'],
       );
-      // Clicking skip should fully disable the calibration prompt (do not re-open)
       skipBtn.addEventListener('click', () => this.#skipCalibration());
-      content.appendChild(skipBtn);
 
-      // Fade in
+      content.appendChild(title);
+      content.appendChild(text);
+      content.appendChild(animContainer);
+      content.appendChild(progressBar);
+      content.appendChild(skipBtn);
+      cal.appendChild(content);
+
+      this.nodes.shell.appendChild(cal);
+      this.nodes.calibration = cal;
+      this.nodes.calibrationProgress = progressValue;
+      this.nodes.calibrationText = text;
+
+      this.#lastFocusedBeforeCalibration = document.activeElement;
+
       requestAnimationFrame(() => {
+        if (!this.nodes || !this.nodes.calibration) {
+          return;
+        }
         cal.classList.add('visible');
-        // Focus the dialog
         cal.focus();
-        // Install keydown handler
         this.#calibrationKeydownHandler = (ev) =>
           this.#handleCalibrationKeydown(ev);
-        // Ensure calibration keydown listener is scoped to the calibration dialog
         this.#addManagedListener(
           cal,
           'keydown',
           this.#calibrationKeydownHandler,
         );
-        // Trap focus - store focusable elements
         this.#calibrationFocusable = Array.from(
           cal.querySelectorAll(
             'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
           ),
         ).filter((el) => !el.hasAttribute('disabled'));
-        if (this.#calibrationFocusable && this.#calibrationFocusable.length) {
+        if (this.#calibrationFocusable.length) {
           this.#calibrationFocusable[0].focus();
         }
       });
     }
 
     #handleCalibrationWheel(e) {
-      if (this.calibrationSource !== 'trackpad') {
+      if (
+        this.calibrationSource !== 'trackpad' ||
+        !this.#isTrackpadWheel(e)
+      ) {
         return;
       }
-
-      // Re-verify this is a trackpad event, not mouse
-      if (!this.#isTrackpadWheel(e)) {
-        return;
-      }
-
-      // Startup delay - ignore input for INPUT_DETECTION_DELAY after calibration appears
-      if (this.#isCalibrationStartupDelayActive()) {
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-
       e.preventDefault();
       e.stopPropagation();
 
-      // Ignore horizontal swipes for the actual calibration measurement
+      if (this.#isCalibrationStartupDelayActive()) {
+        return;
+      }
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
         return;
       }
 
-      // Accumulate deltaY
       this.calibrationAccum = (this.calibrationAccum || 0) + e.deltaY;
-
       const progress = Math.min(
         Math.abs(this.calibrationAccum) / CALIBRATION_TARGET,
         1,
       );
-
       this.#setCalibrationProgress(progress);
     }
 
     #isCalibrationStartupDelayActive() {
-      return (
+      return Boolean(
         this.calibrationStartTime &&
-        window.performance.now() - this.calibrationStartTime <
-          INPUT_DETECTION_DELAY
+          window.performance.now() - this.calibrationStartTime <
+            INPUT_DETECTION_DELAY,
       );
+    }
+
+    #announce(text, delay = ANNOUNCE_CLEAR_DELAY) {
+      if (!this.liveRegion) {
+        return;
+      }
+      this.liveRegion.textContent = text;
+      this.#addTimer(() => {
+        if (this.liveRegion) {
+          this.liveRegion.textContent = '';
+        }
+      }, delay);
     }
 
     #setCalibrationProgress(progress) {
@@ -1061,31 +1102,20 @@
       if (progress < 1) {
         return;
       }
-      // Step 1 complete?
       if (this.calibrationStep === 0) {
         this.calibrationStep = 1;
         this.calibrationAccum = 0;
         this.calibrationStartTime = window.performance.now();
-        // Reset delay for step 2
         if (this.nodes.calibrationProgress) {
           this.nodes.calibrationProgress.style.width = '0%';
         }
         if (this.nodes.calibrationText) {
           this.nodes.calibrationText.textContent = 'One more time...';
         }
-        // Announce step progression to assistive tech via live region
-        if (this.liveRegion) {
-          this.liveRegion.textContent =
-            'Trackpad calibration: step 1 complete. One more time.';
-          this.#addTimer(() => {
-            if (this.liveRegion) {
-              this.liveRegion.textContent = '';
-            }
-          }, ANNOUNCE_CLEAR_DELAY);
-        }
+        this.#announce('Trackpad calibration: step 1 complete. One more time.');
         return;
       }
-      // Finished
+
       const isNatural = this.calibrationAccum < 0;
       this.invertedScroll = isNatural;
       try {
@@ -1094,32 +1124,15 @@
         this._reportError('localStorage.setItem', err);
       }
       this.needsCalibration = false;
-      // Set cooldown to prevent immediate gesture triggering (e.g. swipe-to-close)
       this.calibrationCooldown =
         window.performance.now() + CALIBRATION_COOLDOWN;
-      // Announce completion
-      if (this.liveRegion) {
-        this.liveRegion.textContent = 'Trackpad calibration complete.';
-        this.#addTimer(() => {
-          if (this.liveRegion) {
-            this.liveRegion.textContent = '';
-          }
-        }, ANNOUNCE_CLEAR_DELAY + COMPLETION_ANNOUNCE_OFFSET);
-      }
-      // Close calibration
-      this.nodes.calibration.classList.remove('visible');
-      this.#addTimer(() => {
-        this.#cleanupCalibrationHandlers();
-        this.#removeCalibrationNodes();
-        this.calibrationActive = false;
-        this.calibrationSource = null;
-      }, CALIBRATION_CLOSE_DELAY);
+      this.#announce(
+        'Trackpad calibration complete.',
+        ANNOUNCE_CLEAR_DELAY + COMPLETION_ANNOUNCE_OFFSET,
+      );
+      this.#closeCalibration();
     }
 
-    /**
-     * Removes calibration-related event handlers.
-     * Extracted to avoid code duplication between #setCalibrationProgress and #closeCalibration.
-     */
     #cleanupCalibrationHandlers() {
       if (this.#calibrationKeydownHandler) {
         try {
@@ -1141,11 +1154,8 @@
       this.#calibrationFocusable = null;
     }
 
-    /**
-     * Removes calibration DOM nodes and resets related state.
-     */
     #removeCalibrationNodes() {
-      if (this.nodes.calibration) {
+      if (this.nodes && this.nodes.calibration) {
         this.nodes.calibration.remove();
         this.nodes.calibration = null;
         this.nodes.calibrationProgress = null;
@@ -1158,10 +1168,8 @@
         return;
       }
       if (ev.key === 'Escape' || ev.key === 'Esc') {
-        // Prevent Escape from bubbling to the global key handler and closing the overlay.
         ev.preventDefault();
         ev.stopPropagation();
-        // Treat Escape as a 'skip' action – the user intends to dismiss the calibration without completing it
         this.#skipCalibration();
         return;
       }
@@ -1173,19 +1181,18 @@
         return;
       }
       const activeIndex = focusables.indexOf(document.activeElement);
-      let nextIndex = 0;
-      if (ev.shiftKey) {
-        nextIndex = activeIndex > 0 ? activeIndex - 1 : focusables.length - 1;
-      } else {
-        nextIndex = (activeIndex + 1) % focusables.length;
-      }
+      const nextIndex = ev.shiftKey
+        ? activeIndex > 0
+          ? activeIndex - 1
+          : focusables.length - 1
+        : (activeIndex + 1) % focusables.length;
       ev.preventDefault();
       ev.stopPropagation();
       focusables[nextIndex].focus();
     }
 
     #closeCalibration() {
-      if (!this.calibrationActive || !this.nodes.calibration) {
+      if (!this.calibrationActive || !this.nodes || !this.nodes.calibration) {
         return;
       }
       this.nodes.calibration.classList.remove('visible');
@@ -1208,21 +1215,15 @@
     }
 
     #skipCalibration() {
-      // Mark calibration as not required and clear any progress
       this.needsCalibration = false;
       this.calibrationAccum = 0;
       this.calibrationStep = 0;
       this.calibrationStartTime = 0;
-      // Prevent immediate re-triggering
       this.calibrationCooldown =
         window.performance.now() + CALIBRATION_COOLDOWN;
       this.#closeCalibration();
     }
 
-    /**
-     * Initializes the IntersectionObserver for lazy discovery of galleries.
-     * @private
-     */
     #initObserver() {
       if (this.#observer || typeof IntersectionObserver !== 'function') {
         return;
@@ -1231,9 +1232,8 @@
         (entries) => {
           entries.forEach((entry) => {
             if (entry.isIntersecting) {
-              const el = /** @type {Element} */ (entry.target);
-              this.scanContainer(el);
-              this.#observer.unobserve(el);
+              this.scanContainer(entry.target);
+              this.#observer.unobserve(entry.target);
             }
           });
         },
@@ -1241,28 +1241,28 @@
       );
     }
 
-    /**
-     * Scan article and .gallery containers for images lazily.
-     * @private
-     */
+    #registerCollection(container) {
+      const idx = this.collections.length;
+      this.collections.push({
+        id: `spot-${this.#randId()}`,
+        container,
+        items: [],
+        scanned: false,
+      });
+      container.dataset.spotlightCollectionIndex = String(idx);
+      return idx;
+    }
+
     #scanCollections() {
       this.collections = [];
       this.#scannedImages = new WeakSet();
       this.#trackedElements = new Set();
 
-      const containers = $$('article, .gallery');
+      const containers = $$(getAutoRootSelector());
       this.#initObserver();
 
-      containers.forEach((container, idx) => {
-        this.collections.push({
-          id: `spot-${this.#randId()}`,
-          container,
-          items: [],
-          scanned: false,
-        });
-
-        // Store internal index for lazy lookup
-        container.dataset.spotlightCollectionIndex = String(idx);
+      containers.forEach((container) => {
+        this.#registerCollection(container);
         if (this.#observer) {
           this.#observer.observe(container);
         } else {
@@ -1271,34 +1271,24 @@
       });
     }
 
-    /**
-     * Scans a specific container for images and initializes its collection.
-     * Exposed as public for lazy scanning from click events.
-     * @param {Element} container - The container element to scan.
-     */
     scanContainer(container) {
       if (!container || !container.dataset) {
         return;
       }
-      const idxStr = container.dataset.spotlightCollectionIndex;
+      let idxStr = container.dataset.spotlightCollectionIndex;
       if (idxStr === undefined) {
-        return;
+        idxStr = String(this.#registerCollection(container));
       }
       const idx = parseInt(idxStr, 10);
       const collection = this.collections[idx];
-
       if (!collection || collection.scanned) {
         return;
       }
 
-      const images = $$('img', container);
-      images.forEach((img) => {
-        // Skip images that belong to nested gallery/article containers.
+      $$('img', container).forEach((img) => {
         if (!this.#isImageInContainer(img, container)) {
           return;
         }
-
-        // Try to get canonical src:
         const src =
           img.dataset.src || img.getAttribute('src') || img.currentSrc || null;
         if (!src) {
@@ -1332,61 +1322,33 @@
         .slice(ID_SLICE_START, ID_SLICE_END);
     }
 
-    // Overlay DOM + controls
-    #createOverlay() {
-      // Root overlay
-      const overlay = create('div', {
-        id: 'spot-overlay',
-        class: CLASS_NAV_HIDDEN,
+    #createPagerNodes() {
+      const pagerLayer = create('div', {
+        id: 'spot-pager-layer',
         'aria-hidden': 'true',
-        tabindex: '-1',
       });
+      const pagerTrack = create('div', { id: 'spot-pager-track' });
+      const makeSlot = (modClass) => {
+        const frame = create('div', {
+          class: `spot-pager-frame ${modClass}`,
+        });
+        const img = create('img', {
+          class: 'spot-pager-img',
+          draggable: 'false',
+          alt: '',
+        });
+        frame.appendChild(img);
+        pagerTrack.appendChild(frame);
+        return { frame, img, index: -1 };
+      };
+      const prev = makeSlot('spot-pager-frame-prev');
+      const current = makeSlot('spot-pager-frame-current');
+      const next = makeSlot('spot-pager-frame-next');
+      pagerLayer.appendChild(pagerTrack);
+      return { pagerLayer, pagerTrack, slots: [prev, current, next] };
+    }
 
-      const bg = create('div', { id: 'spot-bg' });
-      const shell = create('div', {
-        id: 'spot-shell',
-        role: 'dialog',
-        'aria-modal': 'true',
-      });
-      const stage = create('div', { id: 'spot-stage', class: 'spot-stage' });
-
-      const prevBtn = create('button', {
-        id: 'spot-prev',
-        class: 'spot-nav',
-        'aria-label': 'Previous image',
-        'data-dir': '-1',
-      });
-      prevBtn.appendChild(
-        createIcon(PATHS_PREV, 'icon-tabler-chevron-compact-left'),
-      );
-
-      const canvas = create('div', { id: 'spot-canvas', class: 'spot-canvas' });
-      const transform = create('div', {
-        id: 'spot-transform',
-        class: 'spot-transform',
-      });
-      const img = create('img', {
-        id: 'spot-img',
-        draggable: 'false',
-      });
-
-      transform.appendChild(img);
-      canvas.appendChild(transform);
-
-      const nextBtn = create('button', {
-        id: 'spot-next',
-        class: 'spot-nav',
-        'aria-label': 'Next image',
-        'data-dir': '1',
-      });
-      nextBtn.appendChild(
-        createIcon(PATHS_NEXT, 'icon-tabler-chevron-compact-right'),
-      );
-
-      stage.appendChild(prevBtn);
-      stage.appendChild(canvas);
-      stage.appendChild(nextBtn);
-
+    #createUiNodes() {
       const ui = create('div', {
         id: 'spot-ui',
         class: `spot-ui ${CLASS_UI_HIDDEN}`,
@@ -1452,7 +1414,6 @@
       controls.appendChild(zoomIn);
       controls.appendChild(fullscreen);
       controls.appendChild(close);
-
       topbar.appendChild(counter);
       topbar.appendChild(controls);
 
@@ -1460,50 +1421,106 @@
         id: 'spot-caption',
         class: 'spot-caption',
       });
-
       ui.appendChild(topbar);
       ui.appendChild(caption);
 
-      shell.appendChild(stage);
-      shell.appendChild(ui);
+      return {
+        ui,
+        topbar,
+        counter,
+        zoomOut,
+        zoomDisplay,
+        zoomIn,
+        fullscreenBtn: fullscreen,
+        closeBtn: close,
+        caption,
+      };
+    }
 
+    #createOverlay() {
+      const overlay = create('div', {
+        id: 'spot-overlay',
+        class: CLASS_NAV_HIDDEN,
+        'aria-hidden': 'true',
+        tabindex: '-1',
+      });
+      const bg = create('div', { id: 'spot-bg' });
+      const shell = create('div', {
+        id: 'spot-shell',
+        role: 'dialog',
+        'aria-modal': 'true',
+        tabindex: '-1',
+      });
+      const stage = create('div', { id: 'spot-stage', class: 'spot-stage' });
+
+      const prevBtn = create('button', {
+        id: 'spot-prev',
+        class: 'spot-nav',
+        'aria-label': 'Previous image',
+        'data-dir': '-1',
+      });
+      prevBtn.appendChild(
+        createIcon(PATHS_PREV, 'icon-tabler-chevron-compact-left'),
+      );
+
+      const canvas = create('div', { id: 'spot-canvas', class: 'spot-canvas' });
+      const transform = create('div', {
+        id: 'spot-transform',
+        class: 'spot-transform',
+      });
+      const img = create('img', { id: 'spot-img', draggable: 'false' });
+      const pager = this.#createPagerNodes();
+
+      transform.appendChild(img);
+      canvas.appendChild(transform);
+      canvas.appendChild(pager.pagerLayer);
+
+      const nextBtn = create('button', {
+        id: 'spot-next',
+        class: 'spot-nav',
+        'aria-label': 'Next image',
+        'data-dir': '1',
+      });
+      nextBtn.appendChild(
+        createIcon(PATHS_NEXT, 'icon-tabler-chevron-compact-right'),
+      );
+
+      stage.appendChild(prevBtn);
+      stage.appendChild(canvas);
+      stage.appendChild(nextBtn);
+
+      const uiNodes = this.#createUiNodes();
+      shell.appendChild(stage);
+      shell.appendChild(uiNodes.ui);
       overlay.appendChild(bg);
       overlay.appendChild(shell);
-
       document.body.appendChild(overlay);
       this.overlay = overlay;
 
-      // cache nodes
       this.nodes = {
         overlay,
         bg,
         shell,
-        ui,
-        closeBtn: close,
-        zoomIn,
-        zoomOut,
-        zoomDisplay,
-        fullscreenBtn: fullscreen,
         prevBtn,
         nextBtn,
         canvas,
         transform,
         imgNode: img,
-        counter,
-        caption,
+        pagerLayer: pager.pagerLayer,
+        pagerTrack: pager.pagerTrack,
+        ...uiNodes,
       };
+      this.#carousel.slots = pager.slots;
+      this.#fadeableNodesCache = [bg, uiNodes.ui, prevBtn, nextBtn];
 
-      // Cache fadeable nodes to avoid allocating a new array each render frame.
-      // Notice we purposefully exclude 'img' so it NEVER fades out during swipe/transitions.
-      this.#fadeableNodesCache = [bg, ui, prevBtn, nextBtn];
+      this.#bindUiListeners(overlay, uiNodes.topbar);
+      this.#updateFullscreenButton();
+    }
 
-      // track whether pointer is over UI (topbar / caption / buttons / navs)
+    #bindUiListeners(overlay, topbar) {
       this.#pointerOverUi = false;
-      // counter to avoid flicker when moving between tracked elements
       this.#pointerOverUiCount = 0;
 
-      // Elements to track: nav buttons, caption, topbar and all .spot-btn
-      // Note: do NOT track this.nodes.ui because it covers the whole screen and would prevent hiding
       const btns = Array.from(overlay.querySelectorAll('.spot-btn'));
       const trackEls = [
         this.nodes.prevBtn,
@@ -1514,15 +1531,12 @@
       ].filter(Boolean);
 
       const onEnter = () => {
-        this.#pointerOverUiCount = (this.#pointerOverUiCount || 0) + 1;
+        this.#pointerOverUiCount += 1;
         this.#pointerOverUi = true;
-        this.#showUiImmediate();
+        this.#showUi();
       };
       const onLeave = () => {
-        this.#pointerOverUiCount = Math.max(
-          0,
-          (this.#pointerOverUiCount || 0) - 1,
-        );
+        this.#pointerOverUiCount = Math.max(0, this.#pointerOverUiCount - 1);
         if (this.#pointerOverUiCount === 0) {
           this.#pointerOverUi = false;
           this.#scheduleUiHide();
@@ -1534,45 +1548,59 @@
         this.#addManagedListener(el, 'pointerleave', onLeave);
       });
 
-      // Events
-      this.#addManagedListener(this.nodes.closeBtn, 'click', () =>
-        this.close(),
-      );
+      this.#addManagedListener(this.nodes.closeBtn, 'click', () => {
+        this.#showUi();
+        this.close();
+      });
       this.#addManagedListener(this.nodes.bg, 'click', () => this.close());
-      this.#addManagedListener(this.nodes.prevBtn, 'click', () => this.prev());
-      this.#addManagedListener(this.nodes.nextBtn, 'click', () => this.next());
-      this.#addManagedListener(this.nodes.zoomIn, 'click', () =>
-        this.#zoomBy(ZOOM_FACTOR),
-      );
-      this.#addManagedListener(this.nodes.zoomOut, 'click', () =>
-        this.#zoomBy(1 / ZOOM_FACTOR),
-      );
-      this.#addManagedListener(this.nodes.zoomDisplay, 'click', () =>
-        this.#resetZoom(),
-      );
-      this.#addManagedListener(this.nodes.fullscreenBtn, 'click', () =>
-        this.#toggleFullscreen(),
-      );
-      this.#addManagedListener(overlay, 'pointermove', () =>
-        this.#handleUserActivity(),
-      );
-      this.#addManagedListener(overlay, 'pointerdown', () =>
-        this.#handleUserActivity(),
-      );
-      this.#addManagedListener(
-        overlay,
-        'touchstart',
-        () => this.#handleUserActivity(),
-        { passive: true },
-      );
-      this.#updateFullscreenButton();
+      this.#addManagedListener(this.nodes.prevBtn, 'click', () => {
+        this.#showUi();
+        this.prev();
+      });
+      this.#addManagedListener(this.nodes.nextBtn, 'click', () => {
+        this.#showUi();
+        this.next();
+      });
+      this.#addManagedListener(this.nodes.zoomIn, 'click', () => {
+        this.#showUi();
+        this.#zoomBy(ZOOM_FACTOR);
+      });
+      this.#addManagedListener(this.nodes.zoomOut, 'click', () => {
+        this.#showUi();
+        this.#zoomBy(1 / ZOOM_FACTOR);
+      });
+      this.#addManagedListener(this.nodes.zoomDisplay, 'click', () => {
+        this.#showUi();
+        this.#resetZoom();
+      });
+      this.#addManagedListener(this.nodes.fullscreenBtn, 'click', () => {
+        this.#showUi();
+        this.#toggleFullscreen();
+      });
 
-      // Prevent scroll behind overlay
+      // Wake hidden UI only on genuine mouse movement while idle.
+      this.#addManagedListener(overlay, 'pointermove', (e) => {
+        if (e.pointerType === 'mouse' && this.#phase === PHASE.IDLE) {
+          this.#showUi();
+        }
+      });
+
       this.#addManagedListener(
         overlay,
         'wheel',
         (e) => {
-          if (this.state.open && this.#isPointerOverStage(e)) {
+          if (this.#phase !== PHASE.CLOSED) {
+            e.preventDefault();
+          }
+        },
+        { passive: false },
+      );
+
+      this.#addManagedListener(
+        overlay,
+        'touchmove',
+        (e) => {
+          if (this.#phase !== PHASE.CLOSED) {
             e.preventDefault();
           }
         },
@@ -1580,39 +1608,16 @@
       );
     }
 
-    // check if event target is inside stage so we can handle wheel pan vs page scroll
-    #isPointerOverStage(e) {
-      if (!this.#canvasRectCache && this.nodes && this.nodes.canvas) {
-        this.#canvasRectCache = this.nodes.canvas.getBoundingClientRect();
-      }
-      const rect = this.#canvasRectCache;
-      if (!rect) {
-        return false;
-      }
-      return (
-        e.clientX >= rect.left &&
-        e.clientX <= rect.right &&
-        e.clientY >= rect.top &&
-        e.clientY <= rect.bottom
-      );
-    }
-
     #bindGlobalListeners() {
-      // Keyboard
       this.#addManagedListener(window, 'keydown', (e) =>
         this.#handleKeydown(e),
       );
-
-      // Wheel to zoom (if pointer over image)
       this.#addManagedListener(
         this.nodes.canvas,
         'wheel',
         (e) => this.#handleWheelEvent(e),
-        {
-          passive: false,
-        },
+        { passive: false },
       );
-      // Also listen on overlay for calibration events if they bubble up or occur outside canvas
       this.#addManagedListener(
         this.nodes.overlay,
         'wheel',
@@ -1624,285 +1629,373 @@
         { passive: false },
       );
 
-      // Drag image (pan)
+      this.#bindMousePointerListeners();
+      this.#bindTouchListeners();
+      this.#bindSafariGestureListeners();
+
+      if (typeof ResizeObserver === 'function') {
+        this.#resizeObserver = new ResizeObserver(() => this.#handleResize());
+        this.#resizeObserver.observe(this.nodes.canvas);
+      }
+
+      this.#addManagedListener(document, 'fullscreenchange', () =>
+        this.#syncFullscreenState(),
+      );
+    }
+
+    #bindMousePointerListeners() {
       this.#addManagedListener(this.nodes.imgNode, 'pointerdown', (e) => {
-        if (!this.state.open) {
+        if (e.pointerType === 'touch' || this.#phase !== PHASE.IDLE) {
           return;
         }
-        this.#handleUserActivity();
         if (!e.isPrimary) {
           return;
         }
         this.#dragPointerId = e.pointerId;
-        this.#dragLast.x = e.clientX;
-        this.#dragLast.y = e.clientY;
-        this.#dragLast.time = window.performance.now();
+        this.#dragLast = {
+          x: e.clientX,
+          y: e.clientY,
+          time: window.performance.now(),
+        };
         this.#dragStart = {
           x: e.clientX,
           y: e.clientY,
           time: window.performance.now(),
         };
         this.#dragVelocity = { y: 0 };
-        this.#isVerticalSwipe = false;
+        if (this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON) {
+          this.#setPhase(PHASE.PANNING);
+        }
         try {
           this.nodes.imgNode.setPointerCapture(e.pointerId);
         } catch (err) {
           this._reportError('setPointerCapture', err);
         }
       });
-      this.#addManagedListener(
-        window,
-        'pointermove',
-        (e) => this.#handlePointerMove(e),
-        {},
-      );
-      this.#addManagedListener(
-        window,
-        'pointerup',
-        (e) => {
-          if (this.#dragPointerId === e.pointerId) {
-            if (this.#isVerticalSwipe) {
-              const totalDy = e.clientY - this.#dragStart.y;
-              const velocityY = this.#dragVelocity ? this.#dragVelocity.y : 0;
 
-              // iOS-like: close on fast flick or passing the threshold
-              if (
-                totalDy > SWIPE_DOWN_THRESHOLD ||
-                (totalDy > SWIPE_CLOSE_MIN_DISTANCE &&
-                  velocityY > SWIPE_CLOSE_VELOCITY_THRESHOLD)
-              ) {
-                this.close();
-              } else {
-                this.state.translateY = 0;
-                this.state.translateX = 0; // reset friction X drift too
-                this.#constrainAndSync();
-                this.#startRenderLoop();
-              }
-              this.#isVerticalSwipe = false;
-            }
-            try {
-              this.nodes.imgNode.releasePointerCapture(e.pointerId);
-            } catch (err) {
-              this._reportError('releasePointerCapture', err);
-            }
-            this.#dragPointerId = null;
-          }
-        },
-        {},
-      );
+      this.#addManagedListener(window, 'pointermove', (e) => {
+        if (e.pointerType === 'touch') {
+          return;
+        }
+        this.#handlePointerMove(e);
+      });
 
-      // Touch swipes: detect horizontal swipe when at default zoom to navigate
-      this.touchStart = null;
+      const onPointerEnd = (e) => {
+        if (e.pointerType === 'touch' || this.#dragPointerId !== e.pointerId) {
+          return;
+        }
+        this.#finishPointerDrag(e);
+      };
+
+      this.#addManagedListener(window, 'pointerup', onPointerEnd);
+      this.#addManagedListener(window, 'pointercancel', onPointerEnd);
+    }
+
+    #finishPointerDrag(e) {
+      try {
+        this.nodes.imgNode.releasePointerCapture(e.pointerId);
+      } catch (err) {
+        this._reportError('releasePointerCapture', err);
+      }
+      this.#dragPointerId = null;
+      this.#dragStart = null;
+      if (this.#phase === PHASE.PANNING) {
+        this.#constrainAndSync();
+        this.#startRenderLoop();
+        this.#setPhase(PHASE.IDLE);
+      }
+    }
+
+    #handlePointerMove(e) {
+      if (this.#dragPointerId !== e.pointerId || this.#phase !== PHASE.PANNING) {
+        return;
+      }
+      const dx = e.clientX - this.#dragLast.x;
+      const dy = e.clientY - this.#dragLast.y;
+      this.#dragLast.x = e.clientX;
+      this.#dragLast.y = e.clientY;
+      this.state.translateX += dx;
+      this.state.translateY += dy;
+      this.#constrainAndSync();
+      this.#startRenderLoop();
+    }
+
+    #bindTouchListeners() {
       this.#addManagedListener(
         this.nodes.canvas,
         'touchstart',
-        (e) => {
-          if (!this.state.open) {
-            return;
-          }
-          this.#handleUserActivity();
-          if (e.touches.length === 1) {
-            this.touchStart = {
-              x: e.touches[0].clientX,
-              y: e.touches[0].clientY,
-              t: window.performance.now(),
-            };
-          } else {
-            this.touchStart = null;
-          }
-        },
+        (e) => this.#handleTouchStart(e),
         { passive: true },
+      );
+      this.#addManagedListener(
+        this.nodes.canvas,
+        'touchmove',
+        (e) => this.#handleTouchMove(e),
+        { passive: false },
       );
       this.#addManagedListener(
         this.nodes.canvas,
         'touchend',
         (e) => this.#handleTouchEnd(e),
-        { passive: true },
+        { passive: false },
       );
-
-      // Pinch-to-zoom using Pointer Events
-      this.#bindPinch();
-
-      if (typeof ResizeObserver === 'function') {
-        this.#resizeObserver = new ResizeObserver(() => {
-          if (this.nodes && this.nodes.canvas) {
-            this.#baseRectCache = null;
-            this.#canvasRectCache = this.nodes.canvas.getBoundingClientRect();
-          }
-          if (this.#openTransitionInProgress) {
-            return;
-          }
-          if (!this.state.open) {
-            return;
-          }
-          this.#fitImageToViewport();
-          this.#applyTransform({ immediate: true });
-        });
-        this.#resizeObserver.observe(this.nodes.canvas);
-      }
-
       this.#addManagedListener(
-        document,
-        'fullscreenchange',
-        () => this.#syncFullscreenState(),
-        {},
+        this.nodes.canvas,
+        'touchcancel',
+        (e) => this.#handleTouchCancel(e),
+        { passive: false },
       );
+    }
 
-      // Safari Trackpad Gesture (Pinch)
-      let gestureLastScale = 1;
+    #bindSafariGestureListeners() {
+      // Strictly for macOS Safari trackpad pinch; ignore when touch contacts exist.
+      const shouldIgnoreGesture = () =>
+        this.#phase === PHASE.CLOSED ||
+        this.#phase === PHASE.CLOSING ||
+        this.#phase === PHASE.OPENING ||
+        this.#activeTouchCount > 0 ||
+        window.performance.now() - this.#lastTouchTime < INPUT_DETECTION_DELAY;
+
       this.#addManagedListener(
         this.nodes.canvas,
         'gesturestart',
         (e) => {
-          if (!this.state.open) {
+          if (shouldIgnoreGesture()) {
             return;
           }
           e.preventDefault();
-          if (this.pointers.size > 0) {
-            return;
+          if (this.#carousel.active) {
+            this.#abortCarouselToAnchor();
           }
-          gestureLastScale = 1;
+          this.#gestureLastScale = 1;
           this.#isPinching = true;
+          this.#setPhase(PHASE.PINCHING);
         },
         { passive: false },
       );
+
       this.#addManagedListener(
         this.nodes.canvas,
         'gesturechange',
         (e) => {
-          if (!this.state.open) {
+          if (shouldIgnoreGesture() || this.#phase !== PHASE.PINCHING) {
             return;
           }
           e.preventDefault();
-          if (this.pointers.size > 0) {
+          const scaleVal = Number(e.scale);
+          if (!Number.isFinite(scaleVal) || this.#gestureLastScale <= 0) {
             return;
           }
-          const delta = e.scale / gestureLastScale;
-          gestureLastScale = e.scale;
+          const delta = scaleVal / this.#gestureLastScale;
+          this.#gestureLastScale = scaleVal;
           if (delta !== 1) {
-            // Apply moderation to the delta
-            const moderatedDelta = 1 + (delta - 1);
-            this.#zoomAtPoint(moderatedDelta, e.clientX, e.clientY);
+            this.#zoomAtPoint(delta, e.clientX, e.clientY);
           }
         },
         { passive: false },
       );
+
       this.#addManagedListener(
         this.nodes.canvas,
         'gestureend',
         () => {
-          if (this.pointers.size > 0) {
+          if (this.#activeTouchCount > 0 || !this.#isPinching) {
             return;
           }
           this.#isPinching = false;
+          this.#finishPinchOrBounceBack();
         },
         { passive: false },
       );
     }
 
-    #handleWheelEvent(e) {
-      if (!this.state.open) {
+    #handleResize() {
+      if (!this.nodes || !this.nodes.canvas) {
         return;
       }
-
-      const source = this.#determineWheelSource(e);
-      const isTrackpad = source === 'trackpad';
-
-      if (this.calibrationActive) {
-        this.#processCalibrationWheel(e, isTrackpad);
-        return;
-      }
-
-      // Ignore events during cooldown (e.g. inertia after calibration)
+      const rect = this.nodes.canvas.getBoundingClientRect();
+      this.#canvasRectCache = rect;
       if (
-        this.calibrationCooldown &&
-        window.performance.now() < this.calibrationCooldown
+        this.#phase === PHASE.CLOSED ||
+        this.#phase === PHASE.OPENING ||
+        this.#phase === PHASE.CLOSING
       ) {
         return;
       }
 
-      // Mouse wheel handling: ctrl+wheel = zoom, plain wheel = navigate images
+      this.#recomputeFittedSizeForCurrentImage(rect);
+      if (this.state.scale <= MIN_SCALE + ZOOM_IDLE_EPSILON) {
+        this.state.translateX = 0;
+        this.state.translateY = 0;
+        this.renderState.translateX = 0;
+        this.renderState.translateY = 0;
+      } else {
+        this.#constrainAndSync();
+        this.renderState.translateX = this.state.translateX;
+        this.renderState.translateY = this.state.translateY;
+      }
+      this.#applyTransform({ immediate: true });
+
+      if (this.#carousel.active) {
+        this.#resizeCarousel(rect);
+      }
+    }
+
+    #getCanvasRect() {
+      if (this.nodes && this.nodes.canvas) {
+        const rect = this.nodes.canvas.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          this.#canvasRectCache = rect;
+          return rect;
+        }
+      }
+      return (
+        this.#canvasRectCache || {
+          left: 0,
+          top: 0,
+          width: Math.max(1, window.innerWidth || 1),
+          height: Math.max(1, window.innerHeight || 1),
+        }
+      );
+    }
+
+    #getAttrSize(img) {
+      const attrW = Number.parseFloat(img.getAttribute('width') || '');
+      const attrH = Number.parseFloat(img.getAttribute('height') || '');
+      return attrW > 0 && attrH > 0 ? { width: attrW, height: attrH } : null;
+    }
+
+    #getIntrinsicSize(img, canvasRect) {
+      const fallback = {
+        width: Math.max(1, (canvasRect && canvasRect.width) || 1),
+        height: Math.max(1, (canvasRect && canvasRect.height) || 1),
+      };
+      if (!img) {
+        return fallback;
+      }
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        return { width: img.naturalWidth, height: img.naturalHeight };
+      }
+      return (
+        this.#getAttrSize(img) || {
+          width: Math.max(1, img.width || fallback.width),
+          height: Math.max(1, img.height || fallback.height),
+        }
+      );
+    }
+
+    #computeFittedSize(intrinsicW, intrinsicH, canvasRect) {
+      const cw = Math.max(1, canvasRect.width || window.innerWidth || 1);
+      const ch = Math.max(1, canvasRect.height || window.innerHeight || 1);
+      const iw = Math.max(1, intrinsicW || cw);
+      const ih = Math.max(1, intrinsicH || ch);
+      const scaleW = cw / iw;
+      const scaleH = ch / ih;
+      const fitScale = cw >= ch
+        ? Math.min(scaleW, scaleH, 1)
+        : Math.min(scaleW, scaleH);
+      return {
+        width: Math.max(1, iw * fitScale),
+        height: Math.max(1, ih * fitScale),
+      };
+    }
+
+    #applyFittedSizeToImage(img, canvasRect) {
+      if (!img) {
+        return { width: 1, height: 1 };
+      }
+      const intrinsic = this.#getIntrinsicSize(img, canvasRect);
+      const fitted = this.#computeFittedSize(
+        intrinsic.width,
+        intrinsic.height,
+        canvasRect,
+      );
+      img.style.width = `${fitted.width}px`;
+      img.style.height = `${fitted.height}px`;
+      return fitted;
+    }
+
+    #recomputeFittedSizeForCurrentImage(canvasRect) {
+      const img = this.nodes && this.nodes.imgNode;
+      if (!img) {
+        return;
+      }
+      const intrinsic = this.#getIntrinsicSize(img, canvasRect);
+      const fitted = this.#computeFittedSize(
+        intrinsic.width,
+        intrinsic.height,
+        canvasRect,
+      );
+      this.state.fittedWidth = fitted.width;
+      this.state.fittedHeight = fitted.height;
+      this.state.baseScale = MIN_SCALE;
+      img.style.width = `${fitted.width}px`;
+      img.style.height = `${fitted.height}px`;
+    }
+
+    #fitImageToViewport() {
+      const img = this.nodes && this.nodes.imgNode;
+      if (!img) {
+        return;
+      }
+      const canvasRect = this.#getCanvasRect();
+      this.#recomputeFittedSizeForCurrentImage(canvasRect);
+      this.state.baseScale = MIN_SCALE;
+      this.state.scale = MIN_SCALE;
+      this.state.translateX = 0;
+      this.state.translateY = 0;
+      this.renderState.scale = MIN_SCALE;
+      this.renderState.translateX = 0;
+      this.renderState.translateY = 0;
+    }
+
+    #handleWheelEvent(e) {
+      if (this.#phase === PHASE.CLOSED || this.#phase === PHASE.CLOSING) {
+        return;
+      }
+      const source = this.#determineWheelSource(e);
+      const isTrackpad = source === 'trackpad';
+
+      if (this.calibrationActive) {
+        if (isTrackpad) {
+          this.#handleCalibrationWheel(e);
+        }
+        return;
+      }
+      if (
+        this.calibrationCooldown &&
+        window.performance.now() < this.calibrationCooldown
+      ) {
+        e.preventDefault();
+        return;
+      }
       if (!isTrackpad) {
         this.#processNonTrackpadWheel(e);
         return;
       }
-
-      this.#processTrackpadWheel(e, isTrackpad);
-    }
-
-    #processCalibrationWheel(e, isTrackpad) {
-      if (isTrackpad) {
-        this.#handleCalibrationWheel(e);
-      }
-    }
-
-    /**
-     * Processes non-trackpad wheel events
-     * @param {WheelEvent} e - The wheel event
-     * @private
-     */
-    #processNonTrackpadWheel(e) {
-      e.preventDefault();
-      this.#handleUserActivity();
-      if (e.ctrlKey) {
-        // Ctrl+wheel = zoom
-        this.#handleWheelZoom(e, false);
-      } else {
-        // Plain mouse wheel = navigate images
-        this.#handleMouseWheelNavigation(e.deltaY);
-      }
-    }
-
-    /**
-     * Processes trackpad wheel events
-     * @param {WheelEvent} e - The wheel event
-     * @param {boolean} isTrackpad - Whether the event is from a trackpad
-     * @private
-     */
-    #processTrackpadWheel(e, isTrackpad) {
-      if (isTrackpad && this.needsCalibration && !this.calibrationActive) {
+      if (this.needsCalibration) {
         e.preventDefault();
         this.#showCalibration('trackpad');
         return;
       }
-
       this.#handleTrackpadWheel(e);
     }
 
-    #handleTrackpadWheel(e) {
-      const now = window.performance.now();
-      const timeSinceLastNav = now - (this.#lastSwipeNavTime || 0);
-      const timeSinceLastWheel = now - (this.#lastWheelEventTime || 0);
-
-      // If mode was locked after a swipe navigation, only reset when:
-      // 1. Debounce period has passed (500ms since last nav), AND
-      // 2. Either there's been a significant pause in wheel events (>150ms)
-      //    OR we detect a new gesture start (acceleration in deltaX)
-      // This prevents unlocking during continuous fast swiping with brief gaps,
-      // but allows rapid intentional swipes.
-      if (this.#swipeModeLocked) {
-        const absDeltaX = Math.abs(e.deltaX);
-        // Check for significant acceleration (new swipe start)
-        // We use a threshold of 5 to filter out noise/minor fluctuations in inertia
-        const isAcceleration =
-          absDeltaX >
-          (this.#lastWheelDeltaX || 0) + WHEEL_ACCELERATION_THRESHOLD;
-
-        if (
-          timeSinceLastNav >= SWIPE_DEBOUNCE &&
-          (timeSinceLastWheel > UNLOCK_WHEEL_GAP || isAcceleration)
-        ) {
-          this.#swipeModeLocked = false;
-          this.#wheelMode = null;
-          this.#wheelSwipeAccum = 0;
-        }
-      }
-      this.#lastWheelEventTime = now;
-      this.#lastWheelDeltaX = Math.abs(e.deltaX);
-
-      this.#handleUserActivity();
-      const mode = this.#detectWheelMode(e);
+    #processNonTrackpadWheel(e) {
       e.preventDefault();
+      this.#bumpUiHideTimer();
+      if (e.ctrlKey) {
+        this.#handleWheelZoom(e, false);
+      } else {
+        this.#handleMouseWheelNavigation(e.deltaY);
+      }
+    }
+
+    #handleTrackpadWheel(e) {
+      e.preventDefault();
+      this.#bumpUiHideTimer();
+
+      const mode = this.#detectWheelMode(e);
       if (mode === 'swipe') {
         this.#handleSwipeWheel(e.deltaX);
       } else {
@@ -1911,66 +2004,135 @@
       this.#scheduleWheelGestureReset();
     }
 
-    #commitSwipeNavigation() {
-      this.#lastSwipeNavTime = window.performance.now();
-      this.#wheelSwipeAccum = 0;
-      // Lock mode to 'zoom' to prevent inertia from re-triggering
-      this.#wheelMode = 'zoom';
-      this.#swipeModeLocked = true;
+    #resetWheelGesture() {
+      const g = this.#wheelGesture;
+      g.idleTimer = this.#clearTimer(g.idleTimer);
+      g.state = WHEEL_STATE.IDLE;
+      g.accumX = 0;
+      g.reverseAccumX = 0;
+      g.consumedSign = 0;
+      g.lastAbsDeltaX = 0;
+      g.minAbsDeltaX = Infinity;
+      g.decayFrames = 0;
+      g.consumedAt = 0;
+    }
+
+    #scheduleWheelGestureIdle() {
+      const g = this.#wheelGesture;
+      g.idleTimer = this.#clearTimer(g.idleTimer);
+      g.idleTimer = this.#addTimer(() => {
+        this.#resetWheelGesture();
+        if (this.#phase !== PHASE.SWIPE_CLOSE) {
+          this.#wheelMode = null;
+        }
+      }, WHEEL_GESTURE_IDLE_MS);
+    }
+
+    #markWheelGestureConsumed(sign, absDx, now) {
+      const g = this.#wheelGesture;
+      g.state = WHEEL_STATE.CONSUMED;
+      g.accumX = 0;
+      g.reverseAccumX = 0;
+      g.consumedSign = sign;
+      g.lastAbsDeltaX = absDx;
+      g.minAbsDeltaX = absDx;
+      g.decayFrames = 0;
+      g.consumedAt = now;
+    }
+
+    #triggerSwipeDirection(dx, absDx, now) {
+      const sign = Math.sign(dx);
+      this.#markWheelGestureConsumed(sign, absDx, now);
+      this.#navigateByDirection(dx > 0 ? 1 : -1);
+    }
+
+    #isNewPhysicalWheelImpulse(g, absDx, elapsed) {
+      return (
+        elapsed >= WHEEL_CONSUMED_MIN_MS &&
+        g.decayFrames >= WHEEL_CONSUMED_MIN_DECAY_FRAMES &&
+        g.minAbsDeltaX <= WHEEL_CONSUMED_MAX_MIN_DELTA &&
+        absDx >
+          g.minAbsDeltaX * WHEEL_CONSUMED_ACCEL_MULTIPLIER +
+            WHEEL_CONSUMED_ACCEL_OFFSET
+      );
+    }
+
+    #handleConsumedSwipeWheel(dx, now) {
+      const g = this.#wheelGesture;
+      const absDx = Math.abs(dx);
+      const sign = Math.sign(dx);
+      const elapsed = now - g.consumedAt;
+
+      if (
+        sign !== 0 &&
+        sign === -g.consumedSign &&
+        elapsed >= WHEEL_REVERSE_MIN_MS
+      ) {
+        g.reverseAccumX += dx;
+        if (Math.abs(g.reverseAccumX) >= TRACKPAD_SWIPE_THRESHOLD) {
+          this.#triggerSwipeDirection(dx, absDx, now);
+        }
+        return;
+      }
+
+      g.reverseAccumX = 0;
+      if (absDx < g.lastAbsDeltaX) {
+        g.decayFrames += 1;
+      }
+      g.minAbsDeltaX = Math.min(g.minAbsDeltaX, absDx);
+
+      if (!this.#isNewPhysicalWheelImpulse(g, absDx, elapsed)) {
+        g.lastAbsDeltaX = absDx;
+        return;
+      }
+
+      g.state = WHEEL_STATE.TRACKING;
+      g.accumX = dx;
+      g.lastAbsDeltaX = absDx;
+      if (Math.abs(g.accumX) >= TRACKPAD_SWIPE_THRESHOLD) {
+        this.#triggerSwipeDirection(dx, absDx, now);
+      }
     }
 
     #handleSwipeWheel(deltaX) {
       const now = window.performance.now();
-      const timeSinceLastNav = now - (this.#lastSwipeNavTime || 0);
+      const dx = this.invertedScroll ? -deltaX : deltaX;
+      this.#scheduleWheelGestureIdle();
 
-      // During debounce period, don't accumulate
-      if (timeSinceLastNav < SWIPE_DEBOUNCE) {
+      const g = this.#wheelGesture;
+      if (g.state === WHEEL_STATE.IDLE) {
+        g.state = WHEEL_STATE.TRACKING;
+        g.accumX = 0;
+      }
+      if (g.state === WHEEL_STATE.CONSUMED) {
+        this.#handleConsumedSwipeWheel(dx, now);
         return;
       }
 
-      let dx = deltaX;
-      if (this.invertedScroll) {
-        dx = -dx;
+      if (g.accumX !== 0 && Math.sign(g.accumX) !== Math.sign(dx)) {
+        g.accumX = 0;
       }
-
-      this.#wheelSwipeAccum += dx;
-      if (this.#wheelSwipeAccum > TRACKPAD_SWIPE_THRESHOLD) {
-        this.#commitSwipeNavigation();
-        this.next();
-      } else if (this.#wheelSwipeAccum < -TRACKPAD_SWIPE_THRESHOLD) {
-        this.#commitSwipeNavigation();
-        this.prev();
+      g.accumX += dx;
+      if (Math.abs(g.accumX) >= TRACKPAD_SWIPE_THRESHOLD) {
+        const navDir = g.accumX > 0 ? 1 : -1;
+        this.#markWheelGestureConsumed(Math.sign(dx), Math.abs(dx), now);
+        this.#navigateByDirection(navDir);
       }
     }
 
-    /**
-     * Handle mouse wheel navigation (for non-trackpad users).
-     * Scroll down = next image, scroll up = previous image.
-     * Uses debouncing to prevent rapid navigation.
-     */
     #handleMouseWheelNavigation(deltaY) {
-      if (this.#trackpadSwipeToClose || this.#isVerticalSwipe) {
+      if (this.#trackpadSwipeToClose || this.#phase === PHASE.SWIPE_CLOSE) {
         return;
       }
-
-      // Debounce rapid scrolls
       const now = window.performance.now();
-      if (now - (this.#lastMouseWheelNav || 0) < MOUSE_WHEEL_NAV_DEBOUNCE) {
+      if (now - this.#lastMouseWheelNav < MOUSE_WHEEL_NAV_DEBOUNCE) {
         return;
       }
-
-      // Threshold to filter out tiny movements
       if (Math.abs(deltaY) < MOUSE_WHEEL_NAV_THRESHOLD) {
         return;
       }
-
       this.#lastMouseWheelNav = now;
-
-      if (deltaY > 0) {
-        this.next();
-      } else {
-        this.prev();
-      }
+      this.#navigateByDirection(deltaY > 0 ? 1 : -1);
     }
 
     #detectWheelMode(event) {
@@ -1981,140 +2143,103 @@
         this.#wheelMode = 'zoom';
         return this.#wheelMode;
       }
+      if (this.#wheelGesture.state === WHEEL_STATE.CONSUMED) {
+        this.#wheelMode = 'swipe';
+        return this.#wheelMode;
+      }
       const absX = Math.abs(event.deltaX);
       const absY = Math.abs(event.deltaY);
-
-      // If both deltas are very small, don't lock mode yet
       if (absX < DELTA_THRESHOLD_MIN && absY < DELTA_THRESHOLD_MIN) {
-        return 'zoom'; // Default to zoom/vertical logic for now
+        return 'zoom';
       }
 
       const horizontal =
         (absX > absY * WHEEL_RATIO_THRESHOLD &&
           absX - absY > DELTA_DIFF_THRESHOLD) ||
-        (absY < WHEEL_Y_THRESHOLD && absX > WHEEL_Y_THRESHOLD); // Only treat as horizontal if X is significant
+        (absY < WHEEL_Y_THRESHOLD && absX > WHEEL_Y_THRESHOLD);
 
       if (horizontal) {
         this.#wheelMode = 'swipe';
       } else if (absY > absX) {
-        // Clearly vertical
         this.#wheelMode = 'zoom';
       } else {
-        // Ambiguous (e.g. absX > absY but diff is small)
-        // Don't lock. Return 'zoom' to prevent default but keep listening.
         return 'zoom';
       }
       return this.#wheelMode;
     }
 
     #handleWheelZoom(event, isTrackpad) {
-      // If pinching via gesture, ignore wheel
       if (this.#isPinching) {
         return;
       }
-
-      // Trackpad pinch (ctrlKey)
       if (event.ctrlKey) {
-        const delta = -event.deltaY;
-        const effectiveSensitivity = TRACKPAD_PINCH_SENSITIVITY;
-        const factor = 1 + delta * effectiveSensitivity;
+        if (this.#carousel.active) {
+          this.#abortCarouselToAnchor();
+        }
+        const factor = 1 + -event.deltaY * TRACKPAD_PINCH_SENSITIVITY;
         this.#zoomAtPoint(factor, event.clientX, event.clientY);
         return;
       }
-
-      let deltaY = event.deltaY;
-      if (isTrackpad && this.invertedScroll) {
-        deltaY = -deltaY;
-      }
-
-      // Trackpad vertical swipe (pull down to close)
-      // For trackpad, allow at any zoom level since pan is a different gesture (two-finger drag)
-      // For touch screens, this is handled separately with zoom-level check
       if (isTrackpad) {
+        const deltaY = this.invertedScroll ? -event.deltaY : event.deltaY;
         this.#handleTrackpadSwipeClose(event, deltaY);
       }
     }
 
     #handleTrackpadSwipeClose(event, deltaY) {
-      if (!this.#isVerticalSwipe) {
-        // Only trigger if vertical movement is dominant and significant
-        if (Math.abs(deltaY) > Math.abs(event.deltaX) && Math.abs(deltaY) > 0) {
-          this.#isVerticalSwipe = true;
-          this.#swipeIntent = true;
-          this.#trackpadSwipeToClose = true; // Track that this is a trackpad-initiated close gesture
+      if (this.#phase !== PHASE.SWIPE_CLOSE) {
+        if (
+          this.#phase !== PHASE.IDLE ||
+          Math.abs(deltaY) <= Math.abs(event.deltaX) ||
+          deltaY <= 0
+        ) {
+          return;
         }
+        this.#trackpadSwipeToClose = true;
+        this.#setPhase(PHASE.SWIPE_CLOSE);
       }
 
-      if (!this.#isVerticalSwipe) {
-        return;
-      }
-
-      const dy = deltaY;
-      let dx = event.deltaX;
-      if (this.invertedScroll) {
-        dx = -dx;
-      }
-
-      const { dx: dDx, dy: dDy } = this.#applyFriction(dx, dy);
-
-      this.state.translateY += dDy;
+      const dx = this.invertedScroll ? -event.deltaX : event.deltaX;
+      const { dx: dDx, dy: dDy } = this.#applyFriction(dx, deltaY);
       this.state.translateX += dDx;
-
+      this.state.translateY += dDy;
       this.#startRenderLoop();
 
-      // Break out of the wheel bounce threshold tracking if swiped far enough fast enough
       if (
         this.state.translateY >
         SWIPE_DOWN_THRESHOLD * SWIPE_CLOSE_TRIGGER_MULTIPLIER
       ) {
-        this.#commitSwipeNavigation(); // Locks the inertia gesture to prevent multiple hits
-        this.close();
-      } else if (
-        this.state.translateY <
-        -SWIPE_DOWN_THRESHOLD * SWIPE_CLOSE_TRIGGER_MULTIPLIER
-      ) {
-        this.#commitSwipeNavigation();
         this.close();
       }
     }
 
     #scheduleWheelGestureReset() {
-      if (this.#wheelSwipeTimer) {
-        clearTimeout(this.#wheelSwipeTimer);
-        this.#pendingTimers.delete(this.#wheelSwipeTimer);
-      }
+      this.#wheelSwipeTimer = this.#clearTimer(this.#wheelSwipeTimer);
       this.#wheelSwipeTimer = this.#addTimer(
         () => this.#endWheelGesture(),
-        WHEEL_RESET_DELAY,
+        WHEEL_GESTURE_IDLE_MS,
       );
     }
 
     #endWheelGesture() {
-      if (this.#wheelSwipeTimer) {
-        clearTimeout(this.#wheelSwipeTimer);
-        this.#pendingTimers.delete(this.#wheelSwipeTimer);
-        this.#wheelSwipeTimer = null;
-      }
-      if (this.#isVerticalSwipe) {
+      this.#wheelSwipeTimer = this.#clearTimer(this.#wheelSwipeTimer);
+      if (this.#phase === PHASE.SWIPE_CLOSE) {
         if (this.state.translateY > SWIPE_DOWN_THRESHOLD) {
           this.close();
         } else {
+          this.state.translateX = 0;
           this.state.translateY = 0;
-          this.#constrainAndSync();
+          this.#trackpadSwipeToClose = false;
+          this.#setPhase(PHASE.IDLE);
           this.#startRenderLoop();
         }
-        this.#isVerticalSwipe = false;
-        this.#trackpadSwipeToClose = false;
       }
-      this.#wheelSwipeAccum = 0;
-      // Don't reset wheelMode if we're in a swipe-locked state (protecting against inertia)
-      // The wheel handler will reset it when debounce period ends
-      if (!this.#swipeModeLocked) {
+      if (this.#wheelGesture.state !== WHEEL_STATE.CONSUMED) {
         this.#wheelMode = null;
       }
     }
 
-    #handleUserActivity() {
+    #showUi() {
       if (!this.state.open) {
         return;
       }
@@ -2122,14 +2247,31 @@
       this.#scheduleUiHide();
     }
 
-    #scheduleUiHide() {
-      if (this.#uiHideTimer) {
-        clearTimeout(this.#uiHideTimer);
-        this.#pendingTimers.delete(this.#uiHideTimer);
+    #bumpUiHideTimer() {
+      if (!this.state.open || !this.nodes || !this.nodes.ui) {
+        return;
       }
+      if (this.nodes.ui.classList.contains(CLASS_UI_VISIBLE)) {
+        this.#scheduleUiHide();
+      }
+    }
+
+    #toggleUi() {
+      if (!this.state.open || !this.nodes || !this.nodes.ui) {
+        return;
+      }
+      if (this.nodes.ui.classList.contains(CLASS_UI_VISIBLE)) {
+        this.#uiHideTimer = this.#clearTimer(this.#uiHideTimer);
+        this.#hideUi();
+      } else {
+        this.#showUi();
+      }
+    }
+
+    #scheduleUiHide() {
+      this.#uiHideTimer = this.#clearTimer(this.#uiHideTimer);
       this.#uiHideTimer = this.#addTimer(() => {
         if (this.#pointerOverUi) {
-          // still over UI — reschedule hide
           this.#scheduleUiHide();
         } else {
           this.#hideUi();
@@ -2143,7 +2285,6 @@
       }
       this.nodes.ui.classList.add(CLASS_UI_VISIBLE);
       this.nodes.ui.classList.remove(CLASS_UI_HIDDEN);
-      // ensure navs are visible when UI is shown
       if (this.overlay) {
         this.overlay.classList.remove(CLASS_NAV_HIDDEN);
       }
@@ -2155,14 +2296,12 @@
       }
       this.nodes.ui.classList.add(CLASS_UI_HIDDEN);
       this.nodes.ui.classList.remove(CLASS_UI_VISIBLE);
-      // hide navs with outward animation
       if (this.overlay) {
         this.overlay.classList.add(CLASS_NAV_HIDDEN);
       }
     }
 
     #toggleFullscreen() {
-      this.#handleUserActivity();
       if (this.state.fullscreen) {
         this.#exitFullscreen();
       } else {
@@ -2195,8 +2334,7 @@
     }
 
     #syncFullscreenState() {
-      const isFull = document.fullscreenElement === this.overlay;
-      this.state.fullscreen = Boolean(isFull);
+      this.state.fullscreen = document.fullscreenElement === this.overlay;
       this.#updateFullscreenButton();
     }
 
@@ -2205,7 +2343,6 @@
       if (!btn) {
         return;
       }
-      // Swap icon visibility
       const maximizeIcon = btn.querySelector('.icon-tabler-arrows-maximize');
       const minimizeIcon = btn.querySelector('.icon-tabler-arrows-minimize');
       if (maximizeIcon && minimizeIcon) {
@@ -2219,24 +2356,1092 @@
       btn.setAttribute('aria-pressed', String(this.state.fullscreen));
     }
 
-    #animateSlide(direction, cb) {
-      this.#handleUserActivity();
-      this.#pendingSlideDir = direction || 0;
-      if (typeof cb === 'function') {
-        cb();
+    // --- Prefetch & Collection Helpers ---
+
+    #getItemCacheKey(collectionIndex, itemIndex) {
+      return `${collectionIndex}:${itemIndex}`;
+    }
+
+    #getCollectionItem(collectionIndex, itemIndex) {
+      const collection = this.collections[collectionIndex];
+      if (!collection || itemIndex < 0 || itemIndex >= collection.items.length) {
+        return null;
+      }
+      return collection.items[itemIndex] || null;
+    }
+
+    #getItemSafeSrc(collectionIndex, itemIndex) {
+      const item = this.#getCollectionItem(collectionIndex, itemIndex);
+      return item ? this.#getSafeImageUrl(item.src) : null;
+    }
+
+    #trimPagingPrefetchCache(centerIndex = this.state.itemIndex) {
+      const collection = this.collections[this.state.collectionIndex];
+      if (!collection) {
+        this.#pagingPrefetchCache.clear();
+        this.#pagingPrefetchInFlight.clear();
+        return;
+      }
+      const keep = new Set();
+      for (
+        let idx = centerIndex - PAGING_PREFETCH_RADIUS;
+        idx <= centerIndex + PAGING_PREFETCH_RADIUS;
+        idx++
+      ) {
+        if (idx >= 0 && idx < collection.items.length) {
+          keep.add(this.#getItemCacheKey(this.state.collectionIndex, idx));
+        }
+      }
+      for (const key of this.#pagingPrefetchCache.keys()) {
+        if (!keep.has(key)) {
+          this.#pagingPrefetchCache.delete(key);
+        }
       }
     }
+
+    #prefetchItemSource(collectionIndex, itemIndex) {
+      const key = this.#getItemCacheKey(collectionIndex, itemIndex);
+      if (this.#pagingPrefetchCache.has(key)) {
+        return Promise.resolve(this.#pagingPrefetchCache.get(key));
+      }
+      if (this.#pagingPrefetchInFlight.has(key)) {
+        return this.#pagingPrefetchInFlight.get(key);
+      }
+      const safeSrc = this.#getItemSafeSrc(collectionIndex, itemIndex);
+      if (!safeSrc) {
+        return Promise.resolve(null);
+      }
+
+      const task = new Promise((resolve) => {
+        const preloadImg = new window.Image();
+        let settled = false;
+        const finish = (value) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          preloadImg.onload = null;
+          preloadImg.onerror = null;
+          this.#pagingPrefetchInFlight.delete(key);
+          if (value) {
+            this.#pagingPrefetchCache.set(key, value);
+          }
+          resolve(value);
+        };
+        preloadImg.onload = () => {
+          if (typeof preloadImg.decode === 'function') {
+            preloadImg
+              .decode()
+              .catch(() => {})
+              .finally(() => finish(safeSrc));
+            return;
+          }
+          finish(safeSrc);
+        };
+        preloadImg.onerror = () => finish(null);
+        preloadImg.src = safeSrc;
+        if (preloadImg.complete && preloadImg.naturalWidth) {
+          preloadImg.onload();
+        }
+      });
+
+      this.#pagingPrefetchInFlight.set(key, task);
+      return task;
+    }
+
+    #prefetchAdjacentItems(centerIndex = this.state.itemIndex) {
+      if (!this.state.open) {
+        return;
+      }
+      const collection = this.collections[this.state.collectionIndex];
+      if (!collection) {
+        return;
+      }
+      const prevIndex = centerIndex - 1;
+      const nextIndex = centerIndex + 1;
+      if (prevIndex >= 0) {
+        this.#prefetchItemSource(this.state.collectionIndex, prevIndex).catch(
+          () => {},
+        );
+      }
+      if (nextIndex < collection.items.length) {
+        this.#prefetchItemSource(this.state.collectionIndex, nextIndex).catch(
+          () => {},
+        );
+      }
+      this.#trimPagingPrefetchCache(centerIndex);
+    }
+
+    // --- 3-Slot Bidirectional Carousel ---
+
+    #cancelCarouselHide() {
+      const c = this.#carousel;
+      if (c.hideRafId !== null) {
+        cancelAnimationFrame(c.hideRafId);
+        c.hideRafId = null;
+      }
+      c.hideTimerId = this.#clearTimer(c.hideTimerId);
+    }
+
+    #hidePagerLayerNow() {
+      this.#cancelCarouselHide();
+      this.#carousel.active = false;
+      this.#carousel.trackX = 0;
+      this.#carousel.velocityX = 0;
+      this.#carousel.targetOffsetSlots = 0;
+      if (this.nodes && this.nodes.pagerLayer) {
+        this.nodes.pagerLayer.style.display = 'none';
+      }
+      if (this.nodes && this.nodes.pagerTrack) {
+        this.nodes.pagerTrack.style.transform = 'translate3d(0px, 0px, 0)';
+      }
+      if (this.nodes && this.nodes.transform) {
+        this.nodes.transform.style.visibility = '';
+      }
+    }
+
+    #positionCarouselSlots(canvasRect) {
+      const c = this.#carousel;
+      c.frameWidth = Math.max(1, canvasRect.width || window.innerWidth || 1);
+      c.step = c.frameWidth + PAGING_SPACER_WIDTH;
+      const offsets = [-c.step, 0, c.step];
+      c.slots.forEach((slot, i) => {
+        slot.frame.style.width = `${c.frameWidth}px`;
+        slot.frame.style.left = `${offsets[i]}px`;
+      });
+    }
+
+    #populateCarouselSlot(slot, itemIndex, canvasRect, overrideSrc = null) {
+      const safeSrc =
+        overrideSrc ||
+        this.#pagingPrefetchCache.get(
+          this.#getItemCacheKey(this.state.collectionIndex, itemIndex),
+        ) ||
+        this.#getItemSafeSrc(this.state.collectionIndex, itemIndex);
+
+      slot.index = itemIndex;
+      slot.img.onload = null;
+      slot.img.onerror = null;
+
+      if (!safeSrc) {
+        slot.img.removeAttribute('src');
+        slot.frame.style.visibility = 'hidden';
+        return;
+      }
+
+      slot.frame.style.visibility = '';
+      slot.img.onload = () => {
+        slot.img.onload = null;
+        this.#applyFittedSizeToImage(slot.img, this.#getCanvasRect());
+      };
+      if (slot.img.getAttribute('src') !== safeSrc) {
+        slot.img.src = safeSrc;
+      }
+      if (slot.img.complete && slot.img.naturalWidth > 0) {
+        slot.img.onload = null;
+        this.#applyFittedSizeToImage(slot.img, canvasRect);
+      } else {
+        slot.img.style.width = '';
+        slot.img.style.height = '';
+      }
+    }
+
+    #ensureCarouselOpen(anchorIndex) {
+      const c = this.#carousel;
+      this.#cancelCarouselHide();
+      const canvasRect = this.#getCanvasRect();
+      this.#positionCarouselSlots(canvasRect);
+
+      const currentSafeSrc = this.#getItemSafeSrc(
+        this.state.collectionIndex,
+        anchorIndex,
+      );
+      if (!currentSafeSrc) {
+        return false;
+      }
+
+      if (!c.active) {
+        c.anchorIndex = anchorIndex;
+        c.trackX = 0;
+        c.velocityX = 0;
+        c.targetOffsetSlots = 0;
+        this.#populateCarouselSlot(c.slots[SLOT_PREV], anchorIndex - 1, canvasRect);
+        this.#populateCarouselSlot(
+          c.slots[SLOT_CURRENT],
+          anchorIndex,
+          canvasRect,
+          currentSafeSrc,
+        );
+        this.#populateCarouselSlot(c.slots[SLOT_NEXT], anchorIndex + 1, canvasRect);
+        c.active = true;
+      }
+
+      this.#applyCarouselTrackTransform();
+      this.nodes.pagerLayer.style.display = 'block';
+      // Keep main image visible for one frame while center slot paints.
+      const centerImg = c.slots[SLOT_CURRENT].img;
+      if (centerImg.complete && centerImg.naturalWidth > 0) {
+        this.nodes.transform.style.visibility = 'hidden';
+      } else {
+        requestAnimationFrame(() => {
+          if (this.#carousel.active && this.nodes && this.nodes.transform) {
+            this.nodes.transform.style.visibility = 'hidden';
+          }
+        });
+      }
+      return true;
+    }
+
+    #applyCarouselTrackTransform() {
+      if (this.nodes && this.nodes.pagerTrack) {
+        this.nodes.pagerTrack.style.transform = `translate3d(${this.#carousel.trackX}px, 0px, 0)`;
+      }
+    }
+
+    #resizeCarousel(canvasRect) {
+      const c = this.#carousel;
+      const prevStep = c.step || 1;
+      const progress = c.trackX / prevStep;
+      this.#positionCarouselSlots(canvasRect);
+      c.trackX = progress * c.step;
+      c.slots.forEach((slot) => {
+        if (slot.index >= 0 && slot.img.complete && slot.img.naturalWidth > 0) {
+          this.#applyFittedSizeToImage(slot.img, canvasRect);
+        }
+      });
+      this.#applyCarouselTrackTransform();
+    }
+
+    #shiftCarousel(direction) {
+      const c = this.#carousel;
+      const collection = this.collections[this.state.collectionIndex];
+      if (!collection || !collection.items.length) {
+        return false;
+      }
+      const nextAnchor = c.anchorIndex + direction;
+      if (nextAnchor < 0 || nextAnchor >= collection.items.length) {
+        return false;
+      }
+
+      const canvasRect = this.#getCanvasRect();
+      if (direction > 0) {
+        const recycled = c.slots.shift();
+        c.slots.push(recycled);
+        c.anchorIndex = nextAnchor;
+        c.trackX += c.step;
+        c.targetOffsetSlots -= 1;
+        this.#populateCarouselSlot(
+          c.slots[SLOT_NEXT],
+          c.anchorIndex + 1,
+          canvasRect,
+        );
+      } else {
+        const recycled = c.slots.pop();
+        c.slots.unshift(recycled);
+        c.anchorIndex = nextAnchor;
+        c.trackX -= c.step;
+        c.targetOffsetSlots += 1;
+        this.#populateCarouselSlot(
+          c.slots[SLOT_PREV],
+          c.anchorIndex - 1,
+          canvasRect,
+        );
+      }
+
+      const offsets = [-c.step, 0, c.step];
+      c.slots.forEach((slot, i) => {
+        slot.frame.style.left = `${offsets[i]}px`;
+      });
+      this.#applyCarouselTrackTransform();
+      this.#prefetchAdjacentItems(c.anchorIndex);
+      return true;
+    }
+
+    #getDominantCarouselSlot() {
+      const c = this.#carousel;
+      const collection = this.collections[this.state.collectionIndex];
+      const maxIndex = collection ? collection.items.length - 1 : 0;
+      const half = c.step * PAGING_COMMIT_RATIO;
+      if (c.trackX <= -half && c.anchorIndex < maxIndex) {
+        return { slotIndex: SLOT_NEXT, offsetPx: c.step, itemIndex: c.anchorIndex + 1 };
+      }
+      if (c.trackX >= half && c.anchorIndex > 0) {
+        return { slotIndex: SLOT_PREV, offsetPx: -c.step, itemIndex: c.anchorIndex - 1 };
+      }
+      return { slotIndex: SLOT_CURRENT, offsetPx: 0, itemIndex: c.anchorIndex };
+    }
+
+    #abortCarouselToAnchor() {
+      const c = this.#carousel;
+      if (!c.active) {
+        return;
+      }
+      this.#pagingToken += 1;
+      if (this.#pagingRafId !== null) {
+        cancelAnimationFrame(this.#pagingRafId);
+        this.#pagingRafId = null;
+      }
+      const dominant = this.#getDominantCarouselSlot();
+      const targetIndex = dominant.itemIndex;
+      this.#syncMainImageToIndex(targetIndex);
+      this.#hidePagerLayerNow();
+      this.#resetZoomImmediate();
+    }
+
+    #syncMainImageToIndex(itemIndex) {
+      const collection = this.collections[this.state.collectionIndex];
+      const item = collection && collection.items[itemIndex];
+      if (!item || !this.nodes || !this.nodes.imgNode) {
+        return;
+      }
+      this.state.itemIndex = itemIndex;
+      this.#setActiveThumbnail(item.el);
+      this.#syncUiForIndex(itemIndex);
+      const safeSrc = this.#getSafeImageUrl(item.src);
+      if (safeSrc) {
+        const img = this.nodes.imgNode;
+        if (img.getAttribute('src') !== safeSrc) {
+          img.src = safeSrc;
+        }
+        this.#toggleSvgClass(img, safeSrc);
+        this.#fitImageToViewport();
+        this.#applyTransform({ immediate: true });
+      }
+    }
+
+    #stopPagingSpring() {
+      this.#pagingToken += 1;
+      if (this.#pagingRafId !== null) {
+        cancelAnimationFrame(this.#pagingRafId);
+        this.#pagingRafId = null;
+      }
+    }
+
+    #startPagingSpring() {
+      this.#stopPagingSpring();
+      const c = this.#carousel;
+      const collection = this.collections[this.state.collectionIndex];
+      if (!collection || !collection.items.length) {
+        this.#hidePagerLayerNow();
+        this.#setPhase(PHASE.IDLE);
+        return;
+      }
+
+      const token = this.#pagingToken;
+      this.#setPhase(PHASE.PAGING_SETTLE);
+      let lastTime = window.performance.now();
+
+      const step = (now) => {
+        if (
+          token !== this.#pagingToken ||
+          this.#phase !== PHASE.PAGING_SETTLE
+        ) {
+          return;
+        }
+        const dt =
+          Math.min(Math.max(0, now - lastTime), PAGING_SPRING_MAX_FRAME_MS) /
+          MS_PER_SECOND;
+        lastTime = now;
+
+        const targetX = -c.targetOffsetSlots * c.step;
+        if (prefersReducedMotion()) {
+          c.trackX = targetX;
+          c.velocityX = 0;
+          this.#applyCarouselTrackTransform();
+          this.#finalizeCarouselSettle(token);
+          return;
+        }
+
+        const prevDisp = c.trackX - targetX;
+        const accel =
+          (-PAGING_SPRING_STIFFNESS * prevDisp -
+            PAGING_SPRING_DAMPING * c.velocityX) /
+          PAGING_SPRING_MASS;
+        c.velocityX += accel * dt;
+        c.trackX += c.velocityX * dt;
+        const nextDisp = c.trackX - targetX;
+
+        const crossedTarget = prevDisp * nextDisp < 0;
+        const settled =
+          (Math.abs(nextDisp) <= PAGING_SPRING_POSITION_EPSILON &&
+            Math.abs(c.velocityX) <= PAGING_SPRING_VELOCITY_EPSILON) ||
+          crossedTarget;
+
+        if (settled) {
+          c.trackX = targetX;
+          c.velocityX = 0;
+          this.#applyCarouselTrackTransform();
+          this.#finalizeCarouselSettle(token);
+          return;
+        }
+
+        this.#applyCarouselTrackTransform();
+        this.#pagingRafId = requestAnimationFrame(step);
+      };
+
+      this.#pagingRafId = requestAnimationFrame(step);
+    }
+
+    #finalizeCarouselSettle(token) {
+      this.#pagingRafId = null;
+      const c = this.#carousel;
+      const collection = this.collections[this.state.collectionIndex];
+      if (!collection || !collection.items.length) {
+        this.#hidePagerLayerNow();
+        this.#setPhase(PHASE.IDLE);
+        return;
+      }
+
+      const finalIndex = clamp(
+        c.anchorIndex + c.targetOffsetSlots,
+        0,
+        collection.items.length - 1,
+      );
+      const item = collection.items[finalIndex];
+      this.state.itemIndex = finalIndex;
+      if (item && item.el) {
+        this.#setActiveThumbnail(item.el);
+      }
+      this.#syncUiForIndex(finalIndex);
+      this.#prefetchAdjacentItems(finalIndex);
+
+      const safeSrc = item ? this.#getSafeImageUrl(item.src) : null;
+      this.#setPhase(PHASE.IDLE);
+
+      if (!safeSrc || !this.nodes || !this.nodes.imgNode) {
+        this.#hidePagerLayerNow();
+        return;
+      }
+
+      const mainImg = this.nodes.imgNode;
+      let done = false;
+      const revealMain = () => {
+        if (done || token !== this.#pagingToken || !this.nodes) {
+          return;
+        }
+        done = true;
+        this.#cancelCarouselHide();
+        this.#fitImageToViewport();
+        this.#applyTransform({ immediate: true });
+        mainImg.style.opacity = '1';
+        c.hideRafId = requestAnimationFrame(() => {
+          c.hideRafId = null;
+          if (token === this.#pagingToken && this.#phase === PHASE.IDLE) {
+            this.#hidePagerLayerNow();
+          }
+        });
+      };
+
+      mainImg.onload = null;
+      mainImg.onerror = null;
+      this.#toggleSvgClass(mainImg, safeSrc);
+      if (mainImg.getAttribute('src') === safeSrc && mainImg.complete) {
+        revealMain();
+        return;
+      }
+
+      mainImg.onload = () => {
+        mainImg.onload = null;
+        revealMain();
+      };
+      mainImg.onerror = () => {
+        mainImg.onerror = null;
+        revealMain();
+      };
+      mainImg.src = safeSrc;
+      c.hideTimerId = this.#addTimer(revealMain, PAGING_HIDE_FALLBACK_DELAY);
+    }
+
+    #canNavigateNow(direction) {
+      if (direction !== -1 && direction !== 1) {
+        return false;
+      }
+      return (
+        this.#phase !== PHASE.CLOSED &&
+        this.#phase !== PHASE.OPENING &&
+        this.#phase !== PHASE.CLOSING &&
+        !this.calibrationActive
+      );
+    }
+
+    #retargetActiveCarousel(direction, totalItems) {
+      const c = this.#carousel;
+      const currentTarget = c.anchorIndex + c.targetOffsetSlots;
+      const desiredTarget = clamp(currentTarget + direction, 0, totalItems - 1);
+      if (desiredTarget === currentTarget) {
+        return;
+      }
+      const nextOffset = desiredTarget - c.anchorIndex;
+      if (nextOffset > 1 || nextOffset < -1) {
+        const shiftDir = nextOffset > 1 ? 1 : -1;
+        if (this.#shiftCarousel(shiftDir)) {
+          c.targetOffsetSlots = desiredTarget - c.anchorIndex;
+        }
+      } else {
+        c.targetOffsetSlots = nextOffset;
+      }
+      this.#syncUiForIndex(desiredTarget);
+      this.#prefetchAdjacentItems(desiredTarget);
+      this.#startPagingSpring();
+    }
+
+    #navigateByDirection(direction) {
+      if (!this.#canNavigateNow(direction)) {
+        return;
+      }
+      const collection = this.collections[this.state.collectionIndex];
+      if (!collection || !collection.items.length) {
+        return;
+      }
+      if (this.#carousel.active) {
+        this.#retargetActiveCarousel(direction, collection.items.length);
+        return;
+      }
+
+      const nextIndex = clamp(
+        this.state.itemIndex + direction,
+        0,
+        collection.items.length - 1,
+      );
+      if (nextIndex === this.state.itemIndex) {
+        return;
+      }
+      this.#resetZoomImmediate();
+      if (!this.#ensureCarouselOpen(this.state.itemIndex)) {
+        return;
+      }
+      this.#carousel.targetOffsetSlots = direction;
+      this.#syncUiForIndex(nextIndex);
+      this.#prefetchAdjacentItems(nextIndex);
+      this.#startPagingSpring();
+    }
+
+    // --- Touch Controller (Single Source of Truth for Touch) ---
+
+    #recordTouchVelocity(state, x, timestamp) {
+      const samples = state.velocitySamples;
+      samples.push({ x, time: timestamp });
+      const cutoff = timestamp - PAGING_VELOCITY_WINDOW_MS;
+      while (
+        samples.length > PAGING_VELOCITY_MIN_SAMPLES &&
+        samples[0].time < cutoff
+      ) {
+        samples.shift();
+      }
+      while (samples.length > PAGING_VELOCITY_MAX_SAMPLES) {
+        samples.shift();
+      }
+    }
+
+    #estimateTouchVelocity(state, currentX, timestamp) {
+      this.#recordTouchVelocity(state, currentX, timestamp);
+      const samples = state.velocitySamples;
+      if (samples.length < PAGING_VELOCITY_MIN_SAMPLES) {
+        return 0;
+      }
+      const last = samples[samples.length - 1];
+      let first = samples[0];
+      for (
+        let i = samples.length - PAGING_VELOCITY_MIN_SAMPLES;
+        i >= 0;
+        i--
+      ) {
+        if (last.time - samples[i].time >= PAGING_VELOCITY_MIN_SAMPLE_MS) {
+          first = samples[i];
+          break;
+        }
+      }
+      const dt = Math.max(1, last.time - first.time);
+      return clamp(
+        (last.x - first.x) / dt,
+        -PAGING_MAX_RELEASE_VELOCITY,
+        PAGING_MAX_RELEASE_VELOCITY,
+      );
+    }
+
+    #findTouchById(touchList, touchId) {
+      if (!touchList || !Number.isInteger(touchId)) {
+        return null;
+      }
+      for (let i = 0; i < touchList.length; i++) {
+        if (touchList[i] && touchList[i].identifier === touchId) {
+          return touchList[i];
+        }
+      }
+      return null;
+    }
+
+    #enterTouchPinch(touches) {
+      const t1 = touches[0];
+      const t2 = touches[1];
+      if (!t1 || !t2) {
+        return;
+      }
+      if (this.#carousel.active) {
+        this.#abortCarouselToAnchor();
+      }
+      if (this.#phase === PHASE.SWIPE_CLOSE) {
+        this.state.translateX = 0;
+        this.state.translateY = 0;
+        this.renderState.translateX = 0;
+        this.renderState.translateY = 0;
+        this.#clearSwipeAnimationEffects();
+      }
+      this.#isPinching = true;
+      this.#setPhase(PHASE.PINCHING);
+      this.#touchState = {
+        mode: 'pinch',
+        id: null,
+        pinchDist: Math.hypot(
+          t2.clientX - t1.clientX,
+          t2.clientY - t1.clientY,
+        ),
+        midX: (t1.clientX + t2.clientX) * CENTER_OFFSET,
+        midY: (t1.clientY + t2.clientY) * CENTER_OFFSET,
+        velocitySamples: [],
+      };
+    }
+
+    #handleTouchStart(e) {
+      this.#activeTouchCount = e.touches ? e.touches.length : 0;
+      if (
+        this.#phase === PHASE.CLOSED ||
+        this.#phase === PHASE.CLOSING ||
+        this.#phase === PHASE.OPENING ||
+        this.calibrationActive
+      ) {
+        return;
+      }
+      if (!e.touches || e.touches.length === 0) {
+        return;
+      }
+      if (e.touches.length >= TWO_FINGERS) {
+        this.#enterTouchPinch(e.touches);
+        return;
+      }
+
+      const touch = e.touches[0];
+      const now = window.performance.now();
+
+      if (this.#phase === PHASE.PAGING_SETTLE || this.#carousel.active) {
+        this.#stopPagingSpring();
+        this.#setPhase(PHASE.PAGING_DRAG);
+        this.#touchState = {
+          mode: 'paging',
+          id: touch.identifier,
+          startX: touch.clientX,
+          startY: touch.clientY,
+          lastX: touch.clientX,
+          lastY: touch.clientY,
+          startedAt: now,
+          lastTime: now,
+          startTrackX: this.#carousel.trackX,
+          retakenFromPaging: true,
+          velocityY: 0,
+          velocitySamples: [{ x: this.#carousel.trackX, time: now }],
+        };
+        return;
+      }
+
+      this.#touchState = {
+        mode: 'pending',
+        id: touch.identifier,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        lastX: touch.clientX,
+        lastY: touch.clientY,
+        startedAt: now,
+        lastTime: now,
+        startTrackX: 0,
+        retakenFromPaging: false,
+        velocityY: 0,
+        velocitySamples: [],
+      };
+    }
+
+    #arbitratePendingTouch(state, dx, dy) {
+      if (Math.hypot(dx, dy) < GESTURE_DEAD_ZONE_PX) {
+        return false;
+      }
+      const isZoomed = this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON;
+      if (isZoomed) {
+        state.mode = 'pan';
+        this.#setPhase(PHASE.PANNING);
+        return true;
+      }
+
+      const absDx = Math.abs(dx);
+      const absDy = Math.abs(dy);
+      if (absDx >= absDy * TOUCH_PAGING_HORIZONTAL_INTENT_RATIO) {
+        if (!this.#ensureCarouselOpen(this.state.itemIndex)) {
+          state.mode = 'ignored';
+          return false;
+        }
+        state.mode = 'paging';
+        state.startTrackX = this.#carousel.trackX;
+        state.velocitySamples = [
+          { x: this.#carousel.trackX, time: window.performance.now() },
+        ];
+        this.#setPhase(PHASE.PAGING_DRAG);
+        return true;
+      }
+      if (dy > 0 && absDy > absDx) {
+        state.mode = 'swipe-close';
+        this.#setPhase(PHASE.SWIPE_CLOSE);
+        return true;
+      }
+      state.mode = 'ignored';
+      return false;
+    }
+
+    #updateTouchPagingDrag(state, touch, now) {
+      const c = this.#carousel;
+      const collection = this.collections[this.state.collectionIndex];
+      const maxIndex = collection ? collection.items.length - 1 : 0;
+      const rawTrackX = state.startTrackX + (touch.clientX - state.startX);
+
+      let nextTrackX = rawTrackX;
+      if (c.anchorIndex === 0 && rawTrackX > 0) {
+        nextTrackX = rawTrackX * PAGING_RUBBER_BAND;
+      } else if (c.anchorIndex === maxIndex && rawTrackX < 0) {
+        nextTrackX = rawTrackX * PAGING_RUBBER_BAND;
+      }
+      c.trackX = nextTrackX;
+
+      while (c.trackX <= -c.step && c.anchorIndex < maxIndex) {
+        if (!this.#shiftCarousel(1)) {
+          break;
+        }
+        state.startTrackX += c.step;
+        this.#syncUiForIndex(c.anchorIndex);
+      }
+      while (c.trackX >= c.step && c.anchorIndex > 0) {
+        if (!this.#shiftCarousel(-1)) {
+          break;
+        }
+        state.startTrackX -= c.step;
+        this.#syncUiForIndex(c.anchorIndex);
+      }
+
+      this.#applyCarouselTrackTransform();
+      this.#recordTouchVelocity(state, c.trackX, now);
+    }
+
+    #updateTouchPinch(touches) {
+      const state = this.#touchState;
+      const t1 = touches[0];
+      const t2 = touches[1];
+      if (!state || !t1 || !t2) {
+        return;
+      }
+      const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+      const midX = (t1.clientX + t2.clientX) * CENTER_OFFSET;
+      const midY = (t1.clientY + t2.clientY) * CENTER_OFFSET;
+      const panDx = midX - state.midX;
+      const panDy = midY - state.midY;
+
+      this.state.translateX += panDx;
+      this.state.translateY += panDy;
+
+      if (state.pinchDist > 0 && dist > 0) {
+        const factor = dist / state.pinchDist;
+        this.#zoomAtPoint(factor, midX, midY);
+      } else {
+        this.#constrainAndSync();
+        this.#startRenderLoop();
+      }
+      state.pinchDist = dist;
+      state.midX = midX;
+      state.midY = midY;
+    }
+
+    #applySingleTouchMove(state, touch, now) {
+      if (state.mode === 'paging') {
+        this.#updateTouchPagingDrag(state, touch, now);
+      } else if (state.mode === 'pan') {
+        this.state.translateX += touch.clientX - state.lastX;
+        this.state.translateY += touch.clientY - state.lastY;
+        this.#constrainAndSync();
+        this.#startRenderLoop();
+      } else if (state.mode === 'swipe-close') {
+        const stepDx = touch.clientX - state.lastX;
+        const stepDy = touch.clientY - state.lastY;
+        const dt = now - state.lastTime;
+        if (dt > 0) {
+          state.velocityY = stepDy / dt;
+        }
+        const damped = this.#applyFriction(stepDx, stepDy);
+        this.state.translateX += damped.dx;
+        this.state.translateY += damped.dy;
+        this.#startRenderLoop();
+      }
+    }
+
+    #handleTouchMove(e) {
+      this.#activeTouchCount = e.touches ? e.touches.length : 0;
+      if (
+        !this.#touchState ||
+        this.#phase === PHASE.CLOSED ||
+        this.#phase === PHASE.CLOSING ||
+        this.#phase === PHASE.OPENING
+      ) {
+        return;
+      }
+      e.preventDefault();
+
+      if (e.touches && e.touches.length >= TWO_FINGERS) {
+        if (this.#touchState.mode !== 'pinch') {
+          this.#enterTouchPinch(e.touches);
+        }
+        this.#updateTouchPinch(e.touches);
+        return;
+      }
+
+      const state = this.#touchState;
+      const touch = this.#findTouchById(e.touches, state.id);
+      if (!touch) {
+        return;
+      }
+      const now = window.performance.now();
+      const dx = touch.clientX - state.startX;
+      const dy = touch.clientY - state.startY;
+      const pendingBlocked =
+        state.mode === 'pending' && !this.#arbitratePendingTouch(state, dx, dy);
+      if (!pendingBlocked) {
+        this.#applySingleTouchMove(state, touch, now);
+      }
+
+      state.lastX = touch.clientX;
+      state.lastY = touch.clientY;
+      state.lastTime = now;
+    }
+
+    #finishCarouselDrag(state, now) {
+      const c = this.#carousel;
+      const collection = this.collections[this.state.collectionIndex];
+      const maxIndex = collection ? collection.items.length - 1 : 0;
+      const velocityPxPerMs = this.#estimateTouchVelocity(state, c.trackX, now);
+      c.velocityX = velocityPxPerMs * MS_PER_SECOND;
+
+      const projectedX = c.trackX + c.velocityX * PAGING_PROJECTION_SEC;
+      const half = c.step * PAGING_COMMIT_RATIO;
+      let offset = 0;
+      if (projectedX <= -half && c.anchorIndex < maxIndex) {
+        offset = 1;
+      } else if (projectedX >= half && c.anchorIndex > 0) {
+        offset = -1;
+      }
+      c.targetOffsetSlots = offset;
+      const targetIndex = clamp(c.anchorIndex + offset, 0, maxIndex);
+      this.#syncUiForIndex(targetIndex);
+      this.#prefetchAdjacentItems(targetIndex);
+      this.#startPagingSpring();
+    }
+
+    #finishPinchOrBounceBack() {
+      if (this.state.scale < MIN_SCALE) {
+        this.state.scale = MIN_SCALE;
+        this.state.translateX = 0;
+        this.state.translateY = 0;
+        this.#startRenderLoop();
+      } else {
+        this.#constrainAndSync();
+        this.#startRenderLoop();
+      }
+      if (this.#phase === PHASE.PINCHING) {
+        this.#setPhase(PHASE.IDLE);
+      }
+    }
+
+    #handlePinchDropToOneFinger(state, remaining) {
+      this.#isPinching = false;
+      if (this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON) {
+        const now = window.performance.now();
+        this.#setPhase(PHASE.PANNING);
+        this.#touchState = {
+          mode: 'pan',
+          id: remaining.identifier,
+          startX: remaining.clientX,
+          startY: remaining.clientY,
+          lastX: remaining.clientX,
+          lastY: remaining.clientY,
+          startedAt: now,
+          lastTime: now,
+          startTrackX: 0,
+          retakenFromPaging: false,
+          velocityY: 0,
+          velocitySamples: [],
+        };
+        return;
+      }
+      this.#finishPinchOrBounceBack();
+      this.#touchState = { ...state, mode: 'ignored', id: remaining.identifier };
+    }
+
+    #finishSwipeCloseTouch(state) {
+      const totalDy = this.state.translateY;
+      const shouldClose =
+        totalDy > SWIPE_DOWN_THRESHOLD ||
+        (totalDy > SWIPE_CLOSE_MIN_DISTANCE &&
+          state.velocityY > SWIPE_CLOSE_VELOCITY_THRESHOLD);
+      if (shouldClose) {
+        this.close();
+        return;
+      }
+      this.state.translateX = 0;
+      this.state.translateY = 0;
+      this.#setPhase(PHASE.IDLE);
+      this.#startRenderLoop();
+    }
+
+    #isTapGesture(state, now) {
+      return (
+        state.mode === 'pending' &&
+        !state.retakenFromPaging &&
+        now - state.startedAt < TAP_MAX_DURATION_MS &&
+        Math.hypot(state.lastX - state.startX, state.lastY - state.startY) <
+          GESTURE_DEAD_ZONE_PX
+      );
+    }
+
+    #handleTouchEnd(e) {
+      this.#activeTouchCount = e.touches ? e.touches.length : 0;
+      const state = this.#touchState;
+      if (!state) {
+        return;
+      }
+      if (state.mode === 'pinch' && this.#activeTouchCount === 1) {
+        this.#handlePinchDropToOneFinger(state, e.touches[0]);
+        return;
+      }
+      if (this.#activeTouchCount > 0) {
+        return;
+      }
+
+      const now = window.performance.now();
+      this.#touchState = null;
+
+      if (state.mode === 'pinch') {
+        this.#isPinching = false;
+        this.#finishPinchOrBounceBack();
+      } else if (state.mode === 'paging') {
+        this.#finishCarouselDrag(state, now);
+      } else if (state.mode === 'swipe-close') {
+        this.#finishSwipeCloseTouch(state);
+      } else if (state.mode === 'pan') {
+        this.#constrainAndSync();
+        this.#setPhase(PHASE.IDLE);
+        this.#startRenderLoop();
+      } else if (this.#isTapGesture(state, now)) {
+        this.#toggleUi();
+      }
+    }
+
+    #handleTouchCancel(e) {
+      this.#activeTouchCount = e.touches ? e.touches.length : 0;
+      const state = this.#touchState;
+      this.#touchState = null;
+      this.#isPinching = false;
+
+      if (!state) {
+        return;
+      }
+      if (state.mode === 'paging' && this.#carousel.active) {
+        this.#carousel.targetOffsetSlots = 0;
+        this.#carousel.velocityX = 0;
+        this.#syncUiForIndex(this.#carousel.anchorIndex);
+        this.#startPagingSpring();
+        return;
+      }
+      if (state.mode === 'swipe-close') {
+        this.state.translateX = 0;
+        this.state.translateY = 0;
+        this.#clearSwipeAnimationEffects();
+        this.#setPhase(PHASE.IDLE);
+        this.#startRenderLoop();
+        return;
+      }
+      this.#finishPinchOrBounceBack();
+      if (this.#carousel.active) {
+        this.#abortCarouselToAnchor();
+      }
+      if (this.#phase !== PHASE.CLOSED && this.#phase !== PHASE.CLOSING) {
+        this.#setPhase(PHASE.IDLE);
+      }
+    }
+
+    // --- UI Synchronization ---
+
+    #syncUiForIndex(index) {
+      const collection = this.collections[this.state.collectionIndex];
+      if (!collection || !collection.items.length || !this.nodes) {
+        return;
+      }
+      const total = collection.items.length;
+      const clamped = clamp(Math.trunc(index), 0, total - 1);
+      const item = collection.items[clamped];
+      const caption = item ? item.caption : '';
+      if (this.nodes.counter) {
+        this.nodes.counter.textContent = `${clamped + 1} / ${total}`;
+      }
+      this.#updateCaption(caption);
+      this.#updateNavButtons(clamped, total);
+      if (this.liveRegion) {
+        const suffix = caption ? `: ${caption}` : '';
+        this.liveRegion.textContent = `Image ${clamped + 1} of ${total}${suffix}`;
+      }
+    }
+
+    #updateNavButtons(index, total) {
+      if (this.nodes.prevBtn) {
+        this.nodes.prevBtn.style.display = index > 0 ? '' : 'none';
+      }
+      if (this.nodes.nextBtn) {
+        this.nodes.nextBtn.style.display = index < total - 1 ? '' : 'none';
+      }
+    }
+
+    #setActiveThumbnail(element) {
+      if (this.#activeThumbnail && this.#activeThumbnail !== element) {
+        this.#activeThumbnail.style.visibility = '';
+      }
+      this.#activeThumbnail = element;
+    }
+
+    #updateCaption(text) {
+      if (!this.nodes || !this.nodes.caption) {
+        return;
+      }
+      const val = (text || '').trim();
+      if (!val) {
+        this.nodes.caption.textContent = '';
+        this.nodes.caption.classList.add('spot-caption-empty');
+        this.nodes.caption.style.display = 'none';
+      } else {
+        this.nodes.caption.textContent = val;
+        this.nodes.caption.classList.remove('spot-caption-empty');
+        this.nodes.caption.style.display = '';
+      }
+    }
+
+    #toggleSvgClass(node, safeSrc) {
+      if (/\.svg($|\?)/i.test(safeSrc)) {
+        node.classList.add('spot-svg');
+      } else {
+        node.classList.remove('spot-svg');
+      }
+    }
+
+    // --- Thumbnail Geometry & Single-Layer Open/Close ---
 
     #captureThumbnailSnapshot(element) {
       if (!element || typeof element.getBoundingClientRect !== 'function') {
         return null;
       }
-
       const rect = element.getBoundingClientRect();
       if (!rect || rect.width <= 0 || rect.height <= 0) {
         return null;
       }
-
       const style = window.getComputedStyle(element);
       return {
         element,
@@ -2246,23 +3451,19 @@
           width: rect.width,
           height: rect.height,
         },
-        borderRadius: style.borderRadius,
-        objectFit: this.#normalizeSnapshotObjectFit(style.objectFit),
-        objectPosition: style.objectPosition || 'center',
-        filter: style.filter !== 'none' ? style.filter : '',
+        borderRadius: style.borderRadius || '0px',
+        objectFit: this.#normalizeObjectFit(style.objectFit),
+        objectPosition: style.objectPosition || 'center center',
+        filter: style.filter && style.filter !== 'none' ? style.filter : '',
       };
     }
 
-    #normalizeSnapshotObjectFit(value) {
+    #normalizeObjectFit(value) {
       const fit = String(value || '')
         .trim()
         .toLowerCase();
-
-      if (!fit) {
-        return 'fill';
-      }
-
       if (
+        !fit ||
         fit === 'initial' ||
         fit === 'inherit' ||
         fit === 'unset' ||
@@ -2271,912 +3472,471 @@
       ) {
         return 'fill';
       }
-
       return fit;
     }
 
-    #resolvePositiveScale(value) {
-      return Number.isFinite(value) && value > 0 ? value : 1;
-    }
-
-    #clampToUnitInterval(value, fallback = CENTER_OFFSET) {
-      if (!Number.isFinite(value)) {
-        return fallback;
-      }
-
-      return Math.min(1, Math.max(0, value));
-    }
-
-    #toPercentString(value) {
-      const safeValue = Math.min(PERCENTAGE, Math.max(0, value));
-      return `${Number(safeValue.toFixed(FLOAT_PRECISION))}%`;
-    }
-
-    #parseObjectPositionToken(token, axis) {
-      if (!token) {
-        return null;
-      }
-
-      const normalized = String(token).trim().toLowerCase();
-
-      if (normalized === 'center') {
+    #parsePositionToken(token, axis) {
+      const norm = String(token || '')
+        .trim()
+        .toLowerCase();
+      if (norm === 'center') {
         return CENTER_OFFSET;
       }
-
       if (axis === 'x') {
-        if (normalized === 'left') {
+        if (norm === 'left') {
           return 0;
         }
-        if (normalized === 'right') {
+        if (norm === 'right') {
           return 1;
         }
       } else {
-        if (normalized === 'top') {
+        if (norm === 'top') {
           return 0;
         }
-        if (normalized === 'bottom') {
+        if (norm === 'bottom') {
           return 1;
         }
       }
-
-      const percentMatch = normalized.match(/^(-?\d*\.?\d+)%$/);
-      if (percentMatch) {
-        return this.#clampToUnitInterval(Number(percentMatch[1]) / PERCENTAGE);
+      const pctMatch = norm.match(/^(-?\d*\.?\d+)%$/);
+      if (pctMatch) {
+        return clamp(Number(pctMatch[1]) / PERCENTAGE, 0, 1);
       }
-
       return null;
     }
 
-    #resolveSingleCloseFlybackObjectPosition(token) {
-      const x = this.#parseObjectPositionToken(token, 'x');
-      const y = this.#parseObjectPositionToken(token, 'y');
-
+    #resolveSinglePositionBias(token) {
+      const x = this.#parsePositionToken(token, 'x');
+      const y = this.#parsePositionToken(token, 'y');
       if (x !== null && y === null) {
         return { x, y: CENTER_OFFSET };
       }
       if (y !== null && x === null) {
         return { x: CENTER_OFFSET, y };
       }
-
-      return {
-        x: this.#clampToUnitInterval(x, CENTER_OFFSET),
-        y: this.#clampToUnitInterval(y, CENTER_OFFSET),
-      };
+      return { x: CENTER_OFFSET, y: CENTER_OFFSET };
     }
 
-    #resolveCloseFlybackObjectPositionPair(tokens) {
-      let xToken = tokens[0] || 'center';
-      let yToken = tokens[1] || 'center';
-
-      if (
-        (xToken === 'top' || xToken === 'bottom') &&
-        (yToken === 'left' || yToken === 'right' || yToken === 'center')
-      ) {
-        [xToken, yToken] = [yToken, xToken];
-      }
-
-      return {
-        x: this.#clampToUnitInterval(
-          this.#parseObjectPositionToken(xToken, 'x'),
-          CENTER_OFFSET,
-        ),
-        y: this.#clampToUnitInterval(
-          this.#parseObjectPositionToken(yToken, 'y'),
-          CENTER_OFFSET,
-        ),
-      };
-    }
-
-    #resolveCloseFlybackObjectPositionBias(objectPosition) {
+    #resolvePositionBias(objectPosition) {
       const tokens = String(objectPosition || 'center center')
         .trim()
         .toLowerCase()
         .split(/\s+/)
         .filter(Boolean);
-
       if (tokens.length === 1) {
-        return this.#resolveSingleCloseFlybackObjectPosition(tokens[0]);
+        return this.#resolveSinglePositionBias(tokens[0]);
       }
-
-      return this.#resolveCloseFlybackObjectPositionPair(tokens);
+      const first = tokens[0] || 'center';
+      const second = tokens[1] || 'center';
+      const swapped =
+        (first === 'top' || first === 'bottom') &&
+        ['left', 'right', 'center'].includes(second);
+      const xToken = swapped ? second : first;
+      const yToken = swapped ? first : second;
+      const px = this.#parsePositionToken(xToken, 'x');
+      const py = this.#parsePositionToken(yToken, 'y');
+      return {
+        x: px === null ? CENTER_OFFSET : px,
+        y: py === null ? CENTER_OFFSET : py,
+      };
     }
 
-    #scaleBorderRadiusForTransform(borderRadius, scaleX, scaleY) {
-      if (!borderRadius) {
+    #computeThumbRadiusPx(borderRadius) {
+      const parsed = Number.parseFloat(borderRadius || '0');
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    }
+
+    #resolveThumbGeometry(rect, canvasRect, snapshot) {
+      const baseW = Math.max(1, this.state.fittedWidth);
+      const baseH = Math.max(1, this.state.fittedHeight);
+      const dx =
+        rect.left +
+        rect.width * CENTER_OFFSET -
+        (canvasRect.left + canvasRect.width * CENTER_OFFSET);
+      const dy =
+        rect.top +
+        rect.height * CENTER_OFFSET -
+        (canvasRect.top + canvasRect.height * CENTER_OFFSET);
+
+      const thumbRatio = rect.width / Math.max(1, rect.height);
+      const imgRatio = baseW / baseH;
+      const ratiosMatch =
+        Math.abs(thumbRatio - imgRatio) / imgRatio <= ASPECT_RATIO_EPSILON;
+      const radiusPx = this.#computeThumbRadiusPx(
+        snapshot && snapshot.borderRadius,
+      );
+
+      if (ratiosMatch) {
+        const s = rect.width / baseW;
+        return {
+          dx,
+          dy,
+          scaleX: s > 0 ? s : 1,
+          scaleY: rect.height / baseH > 0 ? rect.height / baseH : 1,
+          clip: null,
+          radiusPx,
+        };
+      }
+
+      const fit = snapshot ? snapshot.objectFit : 'cover';
+      const pos = snapshot ? snapshot.objectPosition : 'center center';
+      const scaleW = rect.width / baseW;
+      const scaleH = rect.height / baseH;
+      let scaleX = scaleW;
+      let scaleY = scaleH;
+      let clip = null;
+
+      if (fit === 'cover') {
+        const uniform = Math.max(scaleW, scaleH);
+        scaleX = uniform;
+        scaleY = uniform;
+        const overflowX = Math.max(0, baseW * uniform - rect.width);
+        const overflowY = Math.max(0, baseH * uniform - rect.height);
+        const bias = this.#resolvePositionBias(pos);
+        const cropLeft = overflowX * bias.x;
+        const cropTop = overflowY * bias.y;
+        clip = {
+          top: (cropTop / uniform / baseH) * PERCENTAGE,
+          right: ((overflowX - cropLeft) / uniform / baseW) * PERCENTAGE,
+          bottom: ((overflowY - cropTop) / uniform / baseH) * PERCENTAGE,
+          left: (cropLeft / uniform / baseW) * PERCENTAGE,
+        };
+      } else if (fit === 'contain' || fit === 'scale-down') {
+        const contain = Math.min(scaleW, scaleH);
+        scaleX = fit === 'scale-down' ? Math.min(1, contain) : contain;
+        scaleY = scaleX;
+      } else if (fit === 'none') {
+        scaleX = 1;
+        scaleY = 1;
+      }
+
+      return { dx, dy, scaleX, scaleY, clip, radiusPx };
+    }
+
+    #formatClipInset(clip, radiusPx, scaleX, scaleY) {
+      if (!clip) {
         return '';
       }
-
-      const compensationScale = Math.min(
-        this.#resolvePositiveScale(scaleX),
-        this.#resolvePositiveScale(scaleY),
-      );
-
-      if (Math.abs(compensationScale - 1) < SCALE_EPSILON) {
-        return borderRadius;
-      }
-
-      return String(borderRadius).replace(
-        /(-?\d*\.?\d+)px/g,
-        (match, value) => {
-          const numeric = Number(value);
-          if (!Number.isFinite(numeric)) {
-            return match;
-          }
-          return `${Number((numeric / compensationScale).toFixed(FLOAT_PRECISION))}px`;
-        },
-      );
+      const minScale = Math.max(SCALE_EPSILON, Math.min(scaleX, scaleY));
+      const r = radiusPx / minScale;
+      const roundPart = r > 0 ? ` round ${r.toFixed(FLOAT_PRECISION)}px` : '';
+      return `inset(${clip.top.toFixed(FLOAT_PRECISION)}% ${clip.right.toFixed(FLOAT_PRECISION)}% ${clip.bottom.toFixed(FLOAT_PRECISION)}% ${clip.left.toFixed(FLOAT_PRECISION)}%${roundPart})`;
     }
 
-    #applyRoundToInsetClipPath(clipPath, borderRadius) {
-      if (!clipPath || !borderRadius) {
-        return clipPath;
+    #applySingleLayerFrame(geom, bgOpacity, imgOpacity) {
+      const transform = this.nodes && this.nodes.transform;
+      const img = this.nodes && this.nodes.imgNode;
+      if (!transform || !img) {
+        return;
       }
-
-      return String(clipPath).replace(
-        /\)\s*$/,
-        ` round ${String(borderRadius).trim()})`,
-      );
-    }
-
-    #resolveCloseFlybackFitTransform(params) {
-      const {
-        targetWidth,
-        targetHeight,
-        baseWidth,
-        baseHeight,
-        objectFit,
-        objectPosition,
-      } = params;
-      const fit = String(objectFit || 'cover')
-        .trim()
-        .toLowerCase();
-      let scaleX = this.#resolvePositiveScale(targetWidth / baseWidth);
-      let scaleY = this.#resolvePositiveScale(targetHeight / baseHeight);
-      let clipPath = 'inset(0% 0% 0% 0%)';
-
-      if (
-        fit === 'cover' ||
-        fit === 'contain' ||
-        fit === 'none' ||
-        fit === 'scale-down'
-      ) {
-        const containScale = Math.min(
-          targetWidth / baseWidth,
-          targetHeight / baseHeight,
-        );
-        let uniformScale;
-
-        if (fit === 'cover') {
-          uniformScale = Math.max(
-            targetWidth / baseWidth,
-            targetHeight / baseHeight,
-          );
-        } else if (fit === 'none') {
-          uniformScale = 1;
-        } else if (fit === 'scale-down') {
-          uniformScale = Math.min(1, containScale);
-        } else {
-          uniformScale = containScale;
-        }
-
-        uniformScale = this.#resolvePositiveScale(uniformScale);
-        scaleX = uniformScale;
-        scaleY = uniformScale;
-
-        if (fit === 'cover') {
-          const scaledWidth = baseWidth * uniformScale;
-          const scaledHeight = baseHeight * uniformScale;
-          const overflowX = Math.max(0, scaledWidth - targetWidth);
-          const overflowY = Math.max(0, scaledHeight - targetHeight);
-          const bias =
-            this.#resolveCloseFlybackObjectPositionBias(objectPosition);
-
-          const cropLeft = overflowX * bias.x;
-          const cropRight = overflowX - cropLeft;
-          const cropTop = overflowY * bias.y;
-          const cropBottom = overflowY - cropTop;
-
-          const insetLeft = (cropLeft / uniformScale / baseWidth) * PERCENTAGE;
-          const insetRight =
-            (cropRight / uniformScale / baseWidth) * PERCENTAGE;
-          const insetTop = (cropTop / uniformScale / baseHeight) * PERCENTAGE;
-          const insetBottom =
-            (cropBottom / uniformScale / baseHeight) * PERCENTAGE;
-
-          clipPath = `inset(${this.#toPercentString(insetTop)} ${this.#toPercentString(insetRight)} ${this.#toPercentString(insetBottom)} ${this.#toPercentString(insetLeft)})`;
-        }
-      }
-
-      return {
-        scaleX: this.#resolvePositiveScale(scaleX),
-        scaleY: this.#resolvePositiveScale(scaleY),
-        clipPath,
-      };
-    }
-
-    #resolveSharedOpenMetrics(snapshot, img) {
-      const canvasRect = this.nodes.canvas.getBoundingClientRect();
-      const startX =
-        snapshot.rect.left +
-        snapshot.rect.width * CENTER_OFFSET -
-        canvasRect.left -
-        canvasRect.width * CENTER_OFFSET;
-      const startY =
-        snapshot.rect.top +
-        snapshot.rect.height * CENTER_OFFSET -
-        canvasRect.top -
-        canvasRect.height * CENTER_OFFSET;
-      const finalWidth = img.naturalWidth || img.clientWidth;
-      const finalHeight = img.naturalHeight || img.clientHeight;
-
-      if (!finalWidth || !finalHeight) {
-        return null;
-      }
-
-      const fitStart = this.#resolveCloseFlybackFitTransform({
-        targetWidth: snapshot.rect.width,
-        targetHeight: snapshot.rect.height,
-        baseWidth: finalWidth,
-        baseHeight: finalHeight,
-        objectFit: snapshot.objectFit,
-        objectPosition: snapshot.objectPosition,
-      });
-      const startBorderRadius = this.#scaleBorderRadiusForTransform(
-        snapshot.borderRadius,
-        fitStart.scaleX,
-        fitStart.scaleY,
-      );
-      const startClipPath = this.#applyRoundToInsetClipPath(
-        fitStart.clipPath,
-        startBorderRadius,
-      );
-
-      return {
-        startTranslateX: Math.round(startX),
-        startTranslateY: Math.round(startY),
-        finalWidth,
-        finalHeight,
-        startScaleX: fitStart.scaleX,
-        startScaleY: fitStart.scaleY,
-        startClipPath,
-        startBorderRadius,
-        transCss: `${SHARED_ELEMENT_TRANSITION_DURATION}ms ${SHARED_ELEMENT_TRANSITION_EASING}`,
-      };
-    }
-
-    #applySharedOpenInitialState(snapshot, img, metrics) {
-      this.nodes.transform.style.transition = 'none';
-      this.nodes.transform.style.transform = `translate3d(${metrics.startTranslateX}px, ${metrics.startTranslateY}px, 0) scale(1)`;
-
+      transform.style.transition = 'none';
+      transform.style.transform = `translate3d(${geom.dx}px, ${geom.dy}px, 0) scale(${geom.scaleX}, ${geom.scaleY})`;
       img.style.transition = 'none';
-      img.style.width = `${metrics.finalWidth}px`;
-      img.style.height = `${metrics.finalHeight}px`;
-      img.style.objectFit = snapshot.objectFit;
-      img.style.objectPosition = snapshot.objectPosition;
-      img.style.borderRadius = metrics.startBorderRadius;
-      img.style.filter = snapshot.filter;
-      img.style.opacity = '1';
-      img.style.transformOrigin = 'center center';
-      img.style.transform = `translate3d(0px, 0px, 0) scale(${metrics.startScaleX}, ${metrics.startScaleY})`;
-      img.style.clipPath = metrics.startClipPath;
-
-      if (snapshot.element && snapshot.element.style) {
-        snapshot.element.style.visibility = 'hidden';
-      }
-    }
-
-    #createSharedOpenCleanup(img) {
-      return (event) => {
-        if (event && event.target !== this.nodes.transform) {
-          return;
-        }
-
-        if (this.nodes && this.nodes.transform) {
-          this.nodes.transform.removeEventListener(
-            'transitionend',
-            this.#transitionCleanupFn,
+      img.style.transform = '';
+      if (geom.clip) {
+        img.style.clipPath = this.#formatClipInset(
+          geom.clip,
+          geom.radiusPx,
+          geom.scaleX,
+          geom.scaleY,
+        );
+        img.style.borderRadius = '';
+      } else {
+        img.style.clipPath = '';
+        if (geom.radiusPx > 0) {
+          const minScale = Math.max(
+            SCALE_EPSILON,
+            Math.min(geom.scaleX, geom.scaleY),
           );
-        }
-        this.#transitionCleanupFn = null;
-        this.#openTransitionInProgress = false;
-        this.#renderActive = true;
-        this.#startRenderLoop();
-
-        if (this.nodes.transform) {
-          this.nodes.transform.style.transition = '';
-          this.nodes.transform.style.transform = `translate3d(${this.renderState.translateX}px, ${this.renderState.translateY}px, 0) scale(${this.state.baseScale})`;
-        }
-        if (img) {
-          img.style.transition = '';
-          img.style.width = '';
-          img.style.height = '';
-          img.style.transform = '';
-          img.style.clipPath = '';
-          img.style.transformOrigin = '';
-          img.style.objectFit = '';
-          img.style.objectPosition = '';
-          img.style.filter = '';
+          img.style.borderRadius = `${(geom.radiusPx / minScale).toFixed(FLOAT_PRECISION)}px`;
+        } else {
           img.style.borderRadius = '';
         }
+      }
+      img.style.opacity = String(imgOpacity);
+      if (this.nodes.bg) {
+        this.nodes.bg.style.transition = 'none';
+        this.nodes.bg.style.opacity = String(bgOpacity);
+      }
+    }
+
+    #isRectVisibleInViewport(rect) {
+      const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      return (
+        rect &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.bottom > 0 &&
+        rect.top < vh &&
+        rect.right > 0 &&
+        rect.left < vw
+      );
+    }
+
+    #startOpenTransition(snapshot) {
+      const img = this.nodes && this.nodes.imgNode;
+      if (!img || !this.nodes.transform) {
+        this.#setPhase(PHASE.IDLE);
+        this.#showUi();
+        return;
+      }
+
+      const token = ++this.#transitionToken;
+      const canvasRect = this.#getCanvasRect();
+      const startGeom = snapshot
+        ? this.#resolveThumbGeometry(snapshot.rect, canvasRect, snapshot)
+        : {
+            dx: 0,
+            dy: 0,
+            scaleX: CLOSE_FALLBACK_SCALE,
+            scaleY: CLOSE_FALLBACK_SCALE,
+            clip: null,
+            radiusPx: 0,
+          };
+
+      if (snapshot && snapshot.element && snapshot.element.style) {
+        snapshot.element.style.visibility = 'hidden';
+      }
+
+      const zeroClip = startGeom.clip
+        ? { top: 0, right: 0, bottom: 0, left: 0 }
+        : null;
+      const duration = prefersReducedMotion()
+        ? 0
+        : SHARED_ELEMENT_TRANSITION_DURATION;
+      const startTime = window.performance.now();
+
+      const applyProgress = (eased) => {
+        const current = {
+          dx: lerp(startGeom.dx, 0, eased),
+          dy: lerp(startGeom.dy, 0, eased),
+          scaleX: lerp(startGeom.scaleX, 1, eased),
+          scaleY: lerp(startGeom.scaleY, 1, eased),
+          radiusPx: lerp(startGeom.radiusPx, 0, eased),
+          clip: zeroClip
+            ? {
+                top: lerp(startGeom.clip.top, 0, eased),
+                right: lerp(startGeom.clip.right, 0, eased),
+                bottom: lerp(startGeom.clip.bottom, 0, eased),
+                left: lerp(startGeom.clip.left, 0, eased),
+              }
+            : null,
+        };
+        const bgOpacity = snapshot ? eased : eased;
+        const imgOpacity = snapshot ? 1 : eased;
+        this.#openAnimState = { ...current, bgOpacity, imgOpacity };
+        this.#applySingleLayerFrame(current, bgOpacity, imgOpacity);
+      };
+
+      const finish = () => {
+        this.#transitionRafId = null;
+        this.#openAnimState = null;
+        if (token !== this.#transitionToken || this.#phase !== PHASE.OPENING) {
+          return;
+        }
+        this.#applySingleLayerFrame(
+          { dx: 0, dy: 0, scaleX: 1, scaleY: 1, clip: null, radiusPx: 0 },
+          1,
+          1,
+        );
         if (this.nodes.bg) {
           this.nodes.bg.style.transition = '';
         }
-
         this.#openThumbnailSnapshot = null;
+        this.#setPhase(PHASE.IDLE);
+        this.#applyTransform({ immediate: true });
+        this.#showUi();
       };
+
+      if (duration <= 0) {
+        finish();
+        return;
+      }
+
+      applyProgress(0);
+      const tick = (now) => {
+        if (token !== this.#transitionToken || this.#phase !== PHASE.OPENING) {
+          return;
+        }
+        const t = clamp((now - startTime) / duration, 0, 1);
+        applyProgress(evalSharedBezier(t));
+        if (t >= 1) {
+          finish();
+          return;
+        }
+        this.#transitionRafId = requestAnimationFrame(tick);
+      };
+      this.#transitionRafId = requestAnimationFrame(tick);
     }
 
-    #runSharedOpenTransition(img, metrics, cleanup) {
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          if (!this.nodes || !this.nodes.transform) {
-            return;
-          }
-
-          this.nodes.transform.style.transition = `transform ${metrics.transCss}`;
-          this.nodes.transform.style.transform = `translate3d(0px, 0px, 0) scale(${this.state.baseScale})`;
-
-          if (img) {
-            img.style.transition = `transform ${metrics.transCss}, border-radius ${metrics.transCss}, clip-path ${metrics.transCss}, opacity ${metrics.transCss}`;
-            img.style.transform = 'translate3d(0px, 0px, 0) scale(1, 1)';
-            img.style.borderRadius = '0px';
-            img.style.clipPath = 'inset(0% 0% 0% 0% round 0px)';
-            img.style.objectFit = 'contain';
-            img.style.filter = '';
-          }
-
-          this.nodes.transform.addEventListener('transitionend', cleanup);
-        });
-      });
-    }
-
-    #startSharedElementOpen(snapshot, img) {
-      if (
-        !snapshot ||
-        !img ||
-        !this.nodes ||
-        !this.nodes.transform ||
-        !this.nodes.canvas
-      ) {
-        return false;
-      }
-
-      const metrics = this.#resolveSharedOpenMetrics(snapshot, img);
-      if (!metrics) {
-        return false;
-      }
-      this.#applySharedOpenInitialState(snapshot, img, metrics);
-
-      if (this.#transitionCleanupFn && this.nodes.transform) {
-        this.nodes.transform.removeEventListener(
-          'transitionend',
-          this.#transitionCleanupFn,
-        );
-      }
-      const cleanup = this.#createSharedOpenCleanup(img);
-      this.#transitionCleanupFn = cleanup;
-
-      this.#runSharedOpenTransition(img, metrics, cleanup);
-
-      return true;
-    }
-
-    #playStandardSlideIn(direction) {
-      const img = this.nodes && this.nodes.imgNode;
-      if (!img || !this.nodes || !this.nodes.transform) {
-        this.#openTransitionInProgress = false;
-        return false;
-      }
-
-      const dir = direction || 0;
-
-      if (dir) {
-        this.nodes.transform.style.transition = 'none';
-        this.nodes.transform.style.transform = `translate3d(${dir * SLIDE_OFFSET}px, 0px, 0) scale(${SLIDE_SCALE_INITIAL})`;
-        img.style.opacity = '0';
-      } else {
-        this.nodes.transform.style.transition = 'none';
-        this.nodes.transform.style.transform = `translate3d(0px, 0px, 0) scale(${this.state.baseScale})`;
-        img.style.opacity = '1';
-      }
-
-      requestAnimationFrame(() => {
-        this.nodes.transform.style.transition = `transform ${SLIDE_IN_DURATION}ms cubic-bezier(0.3, 1, 0.3, 1)`;
-        this.nodes.transform.style.transform = `translate3d(0px, 0px, 0) scale(${this.state.baseScale})`;
-        img.style.transition = `opacity ${SLIDE_IN_OPACITY_DURATION}ms ease`;
-        img.style.opacity = '1';
-
-        const cleanup = (event) => {
-          if (event && event.target !== this.nodes.transform) {
-            return;
-          }
-
-          if (this.nodes && this.nodes.transform) {
-            this.nodes.transform.removeEventListener('transitionend', cleanup);
-          }
-          this.#transitionCleanupFn = null;
-          this.#openTransitionInProgress = false;
-          this.#renderActive = true;
-          this.#startRenderLoop();
-
-          this.nodes.transform.style.transition = '';
-          this.nodes.transform.style.transform = `translate3d(${this.renderState.translateX}px, ${this.renderState.translateY}px, 0) scale(${this.renderState.scale})`;
-          img.style.transition = '';
+    #captureCloseStartState() {
+      if (this.#carousel.active) {
+        const dominant = this.#getDominantCarouselSlot();
+        const startX = dominant.offsetPx + this.#carousel.trackX;
+        this.#syncMainImageToIndex(dominant.itemIndex);
+        this.#hidePagerLayerNow();
+        return {
+          dx: startX,
+          dy: 0,
+          scaleX: 1,
+          scaleY: 1,
+          clip: null,
+          radiusPx: 0,
+          bgOpacity: 1,
+          imgOpacity: 1,
         };
-
-        if (this.#transitionCleanupFn && this.nodes.transform) {
-          this.nodes.transform.removeEventListener(
-            'transitionend',
-            this.#transitionCleanupFn,
-          );
-        }
-        this.#transitionCleanupFn = cleanup;
-
-        this.nodes.transform.addEventListener('transitionend', cleanup);
-      });
-
-      return true;
-    }
-
-    #scheduleCloseFlybackSync() {
-      if (!this.#closeFlybackState) {
-        return;
       }
-
-      if (this.#closeFlybackSyncRaf !== null) {
-        return;
+      if (this.#phase === PHASE.OPENING) {
+        return this.#openAnimState
+          ? { ...this.#openAnimState }
+          : {
+              dx: 0,
+              dy: 0,
+              scaleX: 1,
+              scaleY: 1,
+              clip: null,
+              radiusPx: 0,
+              bgOpacity: 1,
+              imgOpacity: 0,
+            };
       }
-
-      this.#closeFlybackSyncRaf = requestAnimationFrame(() => {
-        this.#closeFlybackSyncRaf = null;
-        this.#syncCloseFlybackTarget();
-      });
-    }
-
-    #scheduleCloseFlybackCompletion() {
-      const state = this.#closeFlybackState;
-      if (!state) {
-        return;
-      }
-
-      if (this.#closeFlybackCompletionTimer) {
-        clearTimeout(this.#closeFlybackCompletionTimer);
-        this.#pendingTimers.delete(this.#closeFlybackCompletionTimer);
-      }
-
-      this.#closeFlybackCompletionTimer = this.#addTimer(() => {
-        this.#closeFlybackCompletionTimer = null;
-        this.#stopCloseFlybackTracking();
-
-        if (this.state.open || !state.overlay) {
-          return;
-        }
-
-        state.overlay.classList.remove(CLASS_OPEN);
-        state.overlay.setAttribute('aria-hidden', 'true');
-        this.#finishClose(state.overlay, state.lastFocused);
-      }, SHARED_ELEMENT_TRANSITION_DURATION);
-    }
-
-    #getCloseFlybackTargetMetrics(state) {
-      const rect = state.snapshot && state.snapshot.rect;
-
-      if (!rect || rect.width <= 0 || rect.height <= 0) {
-        return null;
-      }
-
-      const style = state.snapshot;
-
-      return {
-        rect,
-        style,
-      };
-    }
-
-    #applyCloseFlybackTarget(targetRect, canvasRect, style, immediate = false) {
-      const targetFilter = style.filter !== 'none' ? style.filter : '';
-      const target = this.#resolveCloseFlybackTransformTarget({
-        targetRect,
-        canvasRect,
-        style,
-      });
-
-      if (immediate) {
-        this.nodes.transform.style.transition = 'none';
-        this.nodes.imgNode.style.transition = 'none';
-      }
-
-      this.nodes.transform.style.transform = `translate3d(${target.x}px, ${target.y}px, 0) scale(1)`;
-      this.nodes.imgNode.style.transformOrigin = 'center center';
-      this.nodes.imgNode.style.transform = `translate3d(0px, 0px, 0) scale(${target.scaleX}, ${target.scaleY})`;
-      this.nodes.imgNode.style.clipPath = target.clipPath;
-      this.nodes.imgNode.style.borderRadius = target.borderRadius;
-      this.nodes.imgNode.style.objectFit = style.objectFit || 'cover';
-      this.nodes.imgNode.style.objectPosition =
-        style.objectPosition || 'center';
-      this.nodes.imgNode.style.filter = targetFilter;
-
-      if (this.nodes.bg) {
-        this.nodes.bg.style.opacity = '0';
-      }
-    }
-
-    #resolveCloseFlybackTransformTarget(params) {
-      const { targetRect, canvasRect, style } = params;
-      const targetWidth = targetRect.width;
-      const targetHeight = targetRect.height;
-      const destX =
-        targetRect.left +
-        targetWidth * CENTER_OFFSET -
-        canvasRect.left -
-        canvasRect.width * CENTER_OFFSET;
-      const destY =
-        targetRect.top +
-        targetHeight * CENTER_OFFSET -
-        canvasRect.top -
-        canvasRect.height * CENTER_OFFSET;
-
-      const state = this.#closeFlybackState;
-      const baseWidth =
-        state && Number.isFinite(state.baseWidth) && state.baseWidth > 0
-          ? state.baseWidth
-          : targetWidth;
-      const baseHeight =
-        state && Number.isFinite(state.baseHeight) && state.baseHeight > 0
-          ? state.baseHeight
-          : targetHeight;
-      const fitTarget = this.#resolveCloseFlybackFitTransform({
-        targetWidth,
-        targetHeight,
-        baseWidth,
-        baseHeight,
-        objectFit: style && style.objectFit,
-        objectPosition: style && style.objectPosition,
-      });
-      const borderRadius = this.#scaleBorderRadiusForTransform(
-        style && style.borderRadius,
-        fitTarget.scaleX,
-        fitTarget.scaleY,
-      );
-
-      return {
-        x: Math.round(destX),
-        y: Math.round(destY),
-        scaleX: fitTarget.scaleX,
-        scaleY: fitTarget.scaleY,
-        clipPath: this.#applyRoundToInsetClipPath(
-          fitTarget.clipPath,
-          borderRadius,
-        ),
-        borderRadius,
-      };
-    }
-
-    #syncCloseFlybackTarget() {
-      const state = this.#closeFlybackState;
-      if (
-        !state ||
-        !state.element ||
-        !this.nodes ||
-        !this.nodes.transform ||
-        !this.nodes.imgNode ||
-        !this.nodes.canvas
-      ) {
-        return false;
-      }
-
-      const targetMetrics = this.#getCloseFlybackTargetMetrics(state);
-      if (!targetMetrics || !targetMetrics.style) {
-        return false;
-      }
-
-      const canvasRect = this.nodes.canvas.getBoundingClientRect();
-      const immediate = Boolean(state.hasSynced);
-      this.#applyCloseFlybackTarget(
-        targetMetrics.rect,
-        canvasRect,
-        targetMetrics.style,
-        immediate,
-      );
-      state.hasSynced = true;
-
-      this.#scheduleCloseFlybackCompletion();
-      return true;
-    }
-
-    #stopCloseFlybackTracking() {
-      const state = this.#closeFlybackState;
-
-      if (state && state.scrollListener) {
-        window.removeEventListener('scroll', state.scrollListener);
-      }
-      if (state && state.resizeListener) {
-        window.removeEventListener('resize', state.resizeListener);
-      }
-      if (this.#closeFlybackSyncRaf !== null) {
-        cancelAnimationFrame(this.#closeFlybackSyncRaf);
-        this.#closeFlybackSyncRaf = null;
-      }
-      if (this.#closeFlybackCompletionTimer) {
-        clearTimeout(this.#closeFlybackCompletionTimer);
-        this.#pendingTimers.delete(this.#closeFlybackCompletionTimer);
-        this.#closeFlybackCompletionTimer = null;
-      }
-
-      this.#closeFlybackState = null;
-    }
-
-    #startCloseFlyback(item, overlay, lastFocused) {
-      this.#stopCloseFlybackTracking();
-
-      const target = item && item.el;
-      if (
-        !target ||
-        !this.nodes ||
-        !this.nodes.transform ||
-        !this.nodes.imgNode ||
-        !this.nodes.canvas
-      ) {
-        return false;
-      }
-
-      const snapshot = this.#captureThumbnailSnapshot(target);
-      if (!snapshot) {
-        return false;
-      }
-
-      const currentImgWidth =
-        this.nodes.imgNode.naturalWidth || this.nodes.imgNode.clientWidth;
-      const currentImgHeight =
-        this.nodes.imgNode.naturalHeight || this.nodes.imgNode.clientHeight;
-      if (!currentImgWidth || !currentImgHeight) {
-        return false;
-      }
-      const transCss = `${SHARED_ELEMENT_TRANSITION_DURATION}ms ${SHARED_ELEMENT_TRANSITION_EASING}`;
-
-      this.nodes.transform.style.transition = 'none';
-      this.nodes.imgNode.style.transition = 'none';
-      this.nodes.imgNode.style.width = `${currentImgWidth}px`;
-      this.nodes.imgNode.style.height = `${currentImgHeight}px`;
-      this.nodes.imgNode.style.objectFit = 'contain';
-      this.nodes.imgNode.style.transformOrigin = 'center center';
-      this.nodes.imgNode.style.transform =
-        'translate3d(0px, 0px, 0) scale(1, 1)';
-      this.nodes.imgNode.style.clipPath = 'inset(0% 0% 0% 0%)';
-
-      this.#closeFlybackState = {
-        element: target,
-        snapshot,
-        baseWidth: currentImgWidth,
-        baseHeight: currentImgHeight,
-        overlay,
-        lastFocused,
-        hasSynced: false,
-      };
-
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          if (!this.#closeFlybackState || this.state.open) {
-            return;
-          }
-
-          if (this.nodes.transform) {
-            this.nodes.transform.style.transition = `transform ${transCss}`;
-          }
-          if (this.nodes.imgNode) {
-            this.nodes.imgNode.style.transition = `transform ${transCss}, border-radius ${transCss}, clip-path ${transCss}, opacity ${transCss}`;
-          }
-          if (this.nodes.bg) {
-            this.nodes.bg.style.transition = `opacity ${transCss}`;
-          }
-
-          this.#syncCloseFlybackTarget();
-        });
-      });
-
-      return true;
-    }
-
-    #resetCloseState(wasClosedViaSwipe) {
-      this.#resetCloseTimers();
-      this.#resetCloseInteractionFlags(wasClosedViaSwipe);
-      this.#resetCloseCalibrationState();
-    }
-
-    #resetCloseTimers() {
-      if (this.#rafId) {
-        cancelAnimationFrame(this.#rafId);
-        this.#rafId = null;
-      }
-
-      if (this.#transitionCleanupFn && this.nodes && this.nodes.transform) {
-        this.nodes.transform.removeEventListener(
-          'transitionend',
-          this.#transitionCleanupFn,
+      if (this.#phase === PHASE.SWIPE_CLOSE) {
+        const absY = Math.abs(this.renderState.translateY);
+        const morphProgress = Math.min(
+          1,
+          absY / (SWIPE_DOWN_THRESHOLD * SWIPE_CLOSE_TRIGGER_MULTIPLIER),
         );
-        this.#transitionCleanupFn = null;
+        const maxScaleRed =
+          SWIPE_SCALE_REDUCTION_BASE * SWIPE_CLOSE_TRIGGER_MULTIPLIER;
+        const scaleOffset = Math.max(0, 1 - morphProgress * maxScaleRed);
+        const s = this.renderState.scale * scaleOffset;
+        return {
+          dx: this.renderState.translateX,
+          dy: this.renderState.translateY,
+          scaleX: s,
+          scaleY: s,
+          clip: null,
+          radiusPx: this.#currentSwipeRadius * s,
+          bgOpacity: this.#currentSwipeBgOpacity,
+          imgOpacity: 1,
+        };
       }
-      this.#openTransitionInProgress = false;
-
-      this.#exitFullscreen();
-      this.#updateFullscreenButton();
-      if (this.#uiHideTimer) {
-        clearTimeout(this.#uiHideTimer);
-        this.#pendingTimers.delete(this.#uiHideTimer);
-      }
-      if (this.#wheelSwipeTimer) {
-        clearTimeout(this.#wheelSwipeTimer);
-        this.#pendingTimers.delete(this.#wheelSwipeTimer);
-      }
-      if (this.#uiShowTimer) {
-        clearTimeout(this.#uiShowTimer);
-        this.#pendingTimers.delete(this.#uiShowTimer);
-      }
-      this.#exitFullscreen();
-      this.#updateFullscreenButton();
+      return {
+        dx: this.renderState.translateX,
+        dy: this.renderState.translateY,
+        scaleX: this.renderState.scale,
+        scaleY: this.renderState.scale,
+        clip: null,
+        radiusPx: 0,
+        bgOpacity: 1,
+        imgOpacity: 1,
+      };
     }
 
-    #resetCloseInteractionFlags(wasClosedViaSwipe) {
-      if (wasClosedViaSwipe) {
-        this.#deferOverflowUnlockOnClose = false;
-        this.#blockInertialScrolling();
-      } else if (!this.#deferOverflowUnlockOnClose) {
-        document.documentElement.style.overflow = '';
+    #interpolateCloseFrame(start, targetGeom, eased, isVisible) {
+      if (!isVisible) {
+        return {
+          geom: {
+            dx: start.dx,
+            dy: start.dy,
+            scaleX: lerp(start.scaleX, start.scaleX * CLOSE_FALLBACK_SCALE, eased),
+            scaleY: lerp(start.scaleY, start.scaleY * CLOSE_FALLBACK_SCALE, eased),
+            clip: null,
+            radiusPx: start.radiusPx,
+          },
+          bgOpacity: lerp(start.bgOpacity, 0, eased),
+          imgOpacity: lerp(start.imgOpacity, 0, eased),
+        };
       }
-
-      this.state.open = false;
-      this.state.fullscreen = false;
-      this.#renderActive = false;
-      this.#wheelSwipeAccum = 0;
-      this.#wheelMode = null;
-      this.#lastSwipeNavTime = 0;
-      this.#swipeModeLocked = false;
-      this.#lastWheelDeltaX = 0;
-      this.#pendingSlideDir = 0;
-
-      if (this.#isVerticalSwipe || this.#trackpadSwipeToClose) {
-        this.#lastSwipeCloseTime = window.performance.now();
-      }
-      this.#isVerticalSwipe = false;
-      this.#trackpadSwipeToClose = false;
-      this.#swipeIntent = false;
-
-      this.#hideUi();
+      const hasClip = Boolean(targetGeom.clip);
+      const fromClip = start.clip || { top: 0, right: 0, bottom: 0, left: 0 };
+      return {
+        geom: {
+          dx: lerp(start.dx, targetGeom.dx, eased),
+          dy: lerp(start.dy, targetGeom.dy, eased),
+          scaleX: lerp(start.scaleX, targetGeom.scaleX, eased),
+          scaleY: lerp(start.scaleY, targetGeom.scaleY, eased),
+          radiusPx: lerp(start.radiusPx, targetGeom.radiusPx, eased),
+          clip: hasClip
+            ? {
+                top: lerp(fromClip.top, targetGeom.clip.top, eased),
+                right: lerp(fromClip.right, targetGeom.clip.right, eased),
+                bottom: lerp(fromClip.bottom, targetGeom.clip.bottom, eased),
+                left: lerp(fromClip.left, targetGeom.clip.left, eased),
+              }
+            : null,
+        },
+        bgOpacity: lerp(start.bgOpacity, 0, eased),
+        imgOpacity: 1,
+      };
     }
 
-    #resetCloseCalibrationState() {
-      if (this.#pendingCalibrationListener) {
-        window.removeEventListener('wheel', this.#pendingCalibrationListener);
-        this.#pendingCalibrationListener = null;
-      }
-      if (this.calibrationActive && this.nodes.calibration) {
-        this.#cleanupCalibrationHandlers();
-        this.#removeCalibrationNodes();
-        this.calibrationActive = false;
-        this.calibrationSource = null;
-      }
-    }
+    #startCloseAnimation(start, item, overlay, lastFocused) {
+      const target = item && item.el;
+      const snapshot = target ? this.#captureThumbnailSnapshot(target) : null;
+      const token = ++this.#transitionToken;
+      const duration = prefersReducedMotion()
+        ? 0
+        : SHARED_ELEMENT_TRANSITION_DURATION;
+      const startTime = window.performance.now();
 
-    #playSlideIn(direction) {
-      const img = this.nodes && this.nodes.imgNode;
-      if (!img) {
-        this.#openTransitionInProgress = false;
-        return false;
+      const complete = () => {
+        this.#transitionRafId = null;
+        if (token !== this.#transitionToken) {
+          return;
+        }
+        this.#finishClose(overlay, lastFocused);
+      };
+
+      if (duration <= 0) {
+        complete();
+        return;
       }
 
-      const dir = direction || 0;
-      const liveSnapshot =
-        dir === 0
-          ? this.#captureThumbnailSnapshot(this.#activeThumbnail)
+      const tick = (now) => {
+        if (token !== this.#transitionToken || this.#phase !== PHASE.CLOSING) {
+          return;
+        }
+        const t = clamp((now - startTime) / duration, 0, 1);
+        const eased = evalSharedBezier(t);
+        const rect =
+          target && typeof target.getBoundingClientRect === 'function'
+            ? target.getBoundingClientRect()
+            : null;
+        const visible = this.#isRectVisibleInViewport(rect);
+        const targetGeom = visible
+          ? this.#resolveThumbGeometry(rect, this.#getCanvasRect(), snapshot)
           : null;
-      const snapshot = liveSnapshot || this.#openThumbnailSnapshot;
+        const frame = this.#interpolateCloseFrame(
+          start,
+          targetGeom,
+          eased,
+          visible,
+        );
+        this.#applySingleLayerFrame(frame.geom, frame.bgOpacity, frame.imgOpacity);
 
-      if (dir === 0 && snapshot) {
-        this.#openThumbnailSnapshot = snapshot;
-        const started = this.#startSharedElementOpen(snapshot, img);
-        if (!started) {
-          this.#openTransitionInProgress = false;
+        if (t >= 1) {
+          complete();
+          return;
         }
-        return started;
-      }
+        this.#transitionRafId = requestAnimationFrame(tick);
+      };
 
-      const started = this.#playStandardSlideIn(dir);
-      if (!started) {
-        this.#openTransitionInProgress = false;
-      }
-      return started;
+      this.#transitionRafId = requestAnimationFrame(tick);
     }
 
-    #bindPinch() {
-      let initialDistance = 0;
-      const onPointerDown = (e) => {
-        if (!this.state.open) {
-          return;
-        }
-        this.#handleUserActivity();
-        this.#swipeIntent = false;
-        this.#trackpadSwipeToClose = false;
-        this.pointers.set(e.pointerId, e);
-        // eslint-disable-next-line no-magic-numbers
-        if (this.pointers.size === 2) {
-          this.#isPinching = true;
-          // calculate distance - optimized: use iterator directly instead of Array.from()
-          const values = this.pointers.values();
-          const p1 = values.next().value;
-          const p2 = values.next().value;
-          initialDistance = Math.hypot(
-            p2.clientX - p1.clientX,
-            p2.clientY - p1.clientY,
-          );
-        }
-      };
-      const onPointerMove = (e) => {
-        if (!this.pointers.has(e.pointerId)) {
-          return;
-        }
-        if (!this.state.open) {
-          this.pointers.clear();
-          this.#isPinching = false;
-          return;
-        }
-        this.#handleUserActivity();
-        this.pointers.set(e.pointerId, e);
-        // eslint-disable-next-line no-magic-numbers
-        if (this.pointers.size === 2) {
-          // Optimized: use iterator directly instead of Array.from()
-          const values = this.pointers.values();
-          const p1 = values.next().value;
-          const p2 = values.next().value;
-          const currentDistance = Math.hypot(
-            p2.clientX - p1.clientX,
-            p2.clientY - p1.clientY,
-          );
-          if (initialDistance > 0) {
-            const delta = currentDistance / initialDistance;
-            initialDistance = currentDistance; // Update for next frame
-            if (delta !== 1) {
-              const sensitivity =
-                e.pointerType === 'touch' ? PINCH_SENSITIVITY_TOUCH : 1;
-              const moderatedDelta = 1 + (delta - 1) * sensitivity;
-              const cx = (p1.clientX + p2.clientX) * CENTER_OFFSET;
-              const cy = (p1.clientY + p2.clientY) * CENTER_OFFSET;
-              this.#zoomAtPoint(moderatedDelta, cx, cy);
-            }
-          }
-        }
-      };
-      const onPointerUp = (e) => {
-        this.pointers.delete(e.pointerId);
-        // eslint-disable-next-line no-magic-numbers
-        if (this.pointers.size < 2) {
-          this.#isPinching = false;
-          initialDistance = 0;
-        }
-      };
-      // Attach to image node
-      this.#addManagedListener(this.nodes.canvas, 'pointerdown', onPointerDown);
-      this.#addManagedListener(window, 'pointermove', onPointerMove);
-      this.#addManagedListener(window, 'pointerup', onPointerUp);
-      this.#addManagedListener(window, 'pointercancel', onPointerUp);
-    }
+    // --- Open / Close Lifecycle ---
 
-    /**
-     * Opens a collection in the spotlight viewer.
-     * @param {number} collectionIndex - Index of the collection to open
-     * @param {number} [itemIndex=0] - Index of the item within the collection
-     */
     openCollection(collectionIndex, itemIndex = 0) {
       if (
         this.#lastSwipeCloseTime &&
         window.performance.now() - this.#lastSwipeCloseTime < CLOSE_DELAY
       ) {
-        return; // Ignore open attempts immediately after a trackpad/touch swipe close
+        return;
       }
-
       const safeCollectionIndex =
         this.#sanitizeCollectionIndex(collectionIndex);
       const safeItemIndex = this.#sanitizeCollectionIndex(itemIndex);
-
       if (safeCollectionIndex === null) {
         this._reportError(
           'openCollection.collectionIndex',
@@ -3191,32 +3951,31 @@
         );
         return;
       }
-
       const collection = this.collections[safeCollectionIndex];
       if (!collection) {
         return;
       }
-
-      // If the container has not been scanned yet (lazy loading), scan it now.
       if (!collection.scanned) {
         this.scanContainer(collection.container);
       }
-
       if (!collection.items[safeItemIndex]) {
         return;
       }
 
-      this.#stopCloseFlybackTracking();
-      this.#openThumbnailSnapshot = this.#captureThumbnailSnapshot(
-        collection.items[safeItemIndex].el,
-      );
-      this.#openTransitionInProgress = true;
+      this.#cancelActiveMotion();
+      this.#resetInteractionPointers();
+      this.#resetWheelGesture();
+      this.#hidePagerLayerNow();
+      this.#pagingPrefetchCache.clear();
+      this.#pagingPrefetchInFlight.clear();
 
-      this.state.open = true;
+      const item = collection.items[safeItemIndex];
+      this.#openThumbnailSnapshot = this.#captureThumbnailSnapshot(item.el);
       this.state.collectionIndex = safeCollectionIndex;
       this.state.itemIndex = safeItemIndex;
-      this.#activeThumbnail = collection.items[safeItemIndex].el;
-      // UI is hidden by default, will show on user activity
+      this.#activeThumbnail = item.el;
+      this.#setPhase(PHASE.OPENING);
+
       this.#showOverlay();
       this.#checkCalibration();
       this.#loadItem();
@@ -3224,254 +3983,134 @@
 
     #showOverlay() {
       this.overlay.style.display = 'block';
+      this.overlay.setAttribute('aria-hidden', 'false');
       this.#lastFocused = document.activeElement;
+      document.documentElement.style.overflow = 'hidden';
 
       requestAnimationFrame(() => {
-        this.overlay.classList.add(CLASS_OPEN);
-        this.overlay.setAttribute('aria-hidden', 'false');
-        document.documentElement.style.overflow = 'hidden';
-        this.nodes.shell.focus();
-
-        if (this.#uiShowTimer) {
-          clearTimeout(this.#uiShowTimer);
-          this.#pendingTimers.delete(this.#uiShowTimer);
-          this.#uiShowTimer = null;
-        }
-
-        const handleTransitionEnd = (e) => {
-          if (e && e.target !== this.nodes.bg) {
-            return;
-          }
-          if (this.nodes.bg) {
-            this.nodes.bg.removeEventListener(
-              'transitionend',
-              handleTransitionEnd,
-            );
-          }
-          if (!this.state.open) {
-            return;
-          }
-
-          this.#showUiImmediate();
-          this.#scheduleUiHide();
-        };
-
-        if (this.nodes.bg) {
-          this.nodes.bg.addEventListener('transitionend', handleTransitionEnd);
-          // Fallback in case transition gets cancelled
-          setTimeout(() => {
-            if (
-              this.state.open &&
-              this.nodes.ui.classList.contains(CLASS_UI_HIDDEN)
-            ) {
-              handleTransitionEnd({ target: this.nodes.bg });
-            }
-          }, UI_TRANSITION_FALLBACK_DELAY);
-        }
-      });
-    }
-
-    /**
-     * Completely destroys the Spotlight instance and cleans up event listeners.
-     */
-    destroy() {
-      this.close();
-      if (this.#trackpadResetTimer !== null) {
-        clearTimeout(this.#trackpadResetTimer);
-        this.#trackpadResetTimer = null;
-      }
-      if (this.#abortController) {
-        this.#abortController.abort();
-      }
-      this.#cleanupManagedListeners();
-      uninitAuto();
-      this.#stopCloseFlybackTracking();
-      this.#openThumbnailSnapshot = null;
-      if (this.#activeThumbnail) {
-        this.#activeThumbnail.style.visibility = '';
-        this.#activeThumbnail = null;
-      }
-
-      // Clean up manually attached listeners and DOM pollution
-      this.#trackedElements.forEach((ref) => {
-        const el = ref.deref();
-        if (!el) {
+        if (!this.overlay || this.#phase === PHASE.CLOSED) {
           return;
         }
-
-        // Remove listener
-        if (this.#attachedListeners.has(el)) {
-          el.removeEventListener('click', this.#attachedListeners.get(el));
+        this.overlay.classList.add(CLASS_OPEN);
+        if (this.nodes && this.nodes.shell) {
+          try {
+            this.nodes.shell.focus({ preventScroll: true });
+          } catch {
+            this.nodes.shell.focus();
+          }
         }
-
-        // Clean up datasets and cursor
-        delete el.dataset.spotlightCollection;
-        delete el.dataset.spotlightIndex;
-        if (el.style.cursor === 'zoom-in') {
-          el.style.cursor = '';
-        }
+        this.#addTimer(() => {
+          if (this.#phase === PHASE.IDLE && this.nodes.ui.classList.contains(CLASS_UI_HIDDEN)) {
+            this.#showUi();
+          }
+        }, SHARED_ELEMENT_TRANSITION_DURATION);
       });
-
-      this.#trackedElements.clear();
-      this.#scannedImages = new WeakSet();
-      this.#attachedListeners = new WeakMap();
-      if (this.#observer) {
-        this.#observer.disconnect();
-        this.#observer = null;
-      }
-      if (this.#resizeObserver) {
-        this.#resizeObserver.disconnect();
-        this.#resizeObserver = null;
-      }
-      this.#baseRectCache = null;
-      this.#canvasRectCache = null;
-      // Clear all pending timers
-      this.#pendingTimers.forEach((id) => clearTimeout(id));
-      this.#pendingTimers.clear();
-      if (this.overlay && this.overlay.parentNode) {
-        this.overlay.parentNode.removeChild(this.overlay);
-      }
-
-      this.#pendingCalibrationListener = null;
-      this.#calibrationKeydownHandler = null;
-      this.#calibrationFocusable = null;
-      this.#lastFocusedBeforeCalibration = null;
-      this.#lastFocused = null;
-      this.#uiShowTimer = null;
-      this.#uiHideTimer = null;
-      this.#wheelSwipeTimer = null;
-      if (this.#weakRefCleanupTimer) {
-        clearTimeout(this.#weakRefCleanupTimer);
-        this.#weakRefCleanupTimer = null;
-      }
-      if (__spotlight_instance === this) {
-        __spotlight_instance = null;
-      }
-      this.liveRegion = null;
-      this.#fadeableNodesCache = null;
-      this.overlay = null;
-      this.nodes = null;
-      this.#cssInjected = false;
     }
 
-    /**
-     * Closes the spotlight viewer and restores the page state.
-     * Handles cleanup of animations, timers, and calibration UI.
-     */
     close() {
-      if (!this.state.open) {
+      if (this.#phase === PHASE.CLOSED || this.#phase === PHASE.CLOSING) {
         return;
       }
       const overlay = this.overlay;
       const lastFocused = this.#lastFocused;
-
-      const item =
-        this.collections[this.state.collectionIndex]?.items[
-          this.state.itemIndex
-        ];
-      const performFlyToTarget =
-        item && item.el && this.nodes.transform && overlay;
-
-      // Delay removing CLASS_OPEN if flying back to thumbnail
-      if (!performFlyToTarget) {
-        this.overlay.classList.remove(CLASS_OPEN);
-        this.overlay.setAttribute('aria-hidden', 'true');
-      }
-
       const wasClosedViaSwipe =
-        this.#isVerticalSwipe || this.#trackpadSwipeToClose;
-      this.#deferOverflowUnlockOnClose =
-        Boolean(performFlyToTarget) && !wasClosedViaSwipe;
+        this.#phase === PHASE.SWIPE_CLOSE || this.#trackpadSwipeToClose;
+      const item = this.#getCollectionItem(
+        this.state.collectionIndex,
+        this.state.itemIndex,
+      );
 
-      this.#resetCloseState(wasClosedViaSwipe);
+      // Capture visual state before cancelling motion or clearing carousel.
+      const startState = this.#captureCloseStartState();
 
-      const flybackStarted =
-        Boolean(performFlyToTarget) &&
-        this.#startCloseFlyback(item, overlay, lastFocused);
+      this.#cancelActiveMotion();
+      this.#resetInteractionPointers();
+      this.#resetWheelGesture();
+      this.#wheelSwipeTimer = this.#clearTimer(this.#wheelSwipeTimer);
+      this.#uiHideTimer = this.#clearTimer(this.#uiHideTimer);
+      this.#wheelMode = null;
 
-      if (!flybackStarted) {
-        this.#deferOverflowUnlockOnClose = false;
-        if (!wasClosedViaSwipe) {
-          document.documentElement.style.overflow = '';
-        }
-        this.overlay.classList.remove(CLASS_OPEN);
-        this.overlay.setAttribute('aria-hidden', 'true');
+      if (wasClosedViaSwipe) {
+        this.#lastSwipeCloseTime = window.performance.now();
+        this.#blockInertialScrolling();
+      }
+      this.#exitFullscreen();
+      this.#hideUi();
+      this.#resetCalibrationState();
+      this.#setPhase(PHASE.CLOSING);
 
-        // Fallback delay to allow basic CSS animation
-        this.#addTimer(() => {
-          this.#finishClose(overlay, lastFocused);
-        }, CLOSE_DELAY);
+      this.#startCloseAnimation(startState, item, overlay, lastFocused);
+    }
+
+    #tryUnlockDocumentOverflow() {
+      if (this.#phase === PHASE.CLOSED && !this.#inertiaBlockActive) {
+        document.documentElement.style.overflow = '';
       }
     }
 
     #finishClose(overlay, lastFocused) {
-      this.#stopCloseFlybackTracking();
-      if (this.#deferOverflowUnlockOnClose) {
-        document.documentElement.style.overflow = '';
-        this.#deferOverflowUnlockOnClose = false;
-      }
+      this.#setPhase(PHASE.CLOSED);
+      this.#tryUnlockDocumentOverflow();
 
-      if (!this.state.open && overlay) {
+      if (overlay) {
+        overlay.classList.remove(CLASS_OPEN);
+        overlay.setAttribute('aria-hidden', 'true');
         overlay.style.display = 'none';
-
-        // Wait 1 frame so `display: none` completely hides the element from the render tree
-        // BEFORE we reset inline inline transform and dimensions
-        requestAnimationFrame(() => {
-          if (this.state.open) {
-            return; // Abort if user reopened it instantly
-          }
-
-          if (this.nodes && this.nodes.transform) {
-            this.nodes.transform.style.transition = '';
-            this.nodes.transform.style.transform = '';
-          }
-          if (this.nodes && this.nodes.imgNode) {
-            this.nodes.imgNode.style.transition = '';
-            this.nodes.imgNode.style.borderRadius = '';
-            this.nodes.imgNode.style.width = '';
-            this.nodes.imgNode.style.height = '';
-            this.nodes.imgNode.style.transform = '';
-            this.nodes.imgNode.style.clipPath = '';
-            this.nodes.imgNode.style.transformOrigin = '';
-            this.nodes.imgNode.style.objectFit = '';
-            this.nodes.imgNode.style.objectPosition = '';
-            this.nodes.imgNode.style.filter = '';
-          }
-          if (this.nodes && this.nodes.bg) {
-            this.nodes.bg.style.transition = '';
-            this.nodes.bg.style.opacity = '';
-          }
-          this.#resetNodeOpacities();
-          this.#openThumbnailSnapshot = null;
-
-          // Restore original thumbnail completely when modal closes
-          if (this.#activeThumbnail) {
-            this.#activeThumbnail.style.visibility = '';
-            this.#activeThumbnail = null;
-          }
-        });
       }
+
+      requestAnimationFrame(() => {
+        if (this.#phase !== PHASE.CLOSED) {
+          return;
+        }
+        if (this.nodes && this.nodes.transform) {
+          this.nodes.transform.style.transition = '';
+          this.nodes.transform.style.transform = '';
+          this.nodes.transform.style.visibility = '';
+        }
+        if (this.nodes && this.nodes.imgNode) {
+          this.nodes.imgNode.style.transition = '';
+          this.nodes.imgNode.style.borderRadius = '';
+          this.nodes.imgNode.style.width = '';
+          this.nodes.imgNode.style.height = '';
+          this.nodes.imgNode.style.transform = '';
+          this.nodes.imgNode.style.clipPath = '';
+          this.nodes.imgNode.style.opacity = '';
+        }
+        if (this.nodes && this.nodes.bg) {
+          this.nodes.bg.style.transition = '';
+          this.nodes.bg.style.opacity = '';
+        }
+        this.#resetNodeOpacities();
+        this.#openThumbnailSnapshot = null;
+        if (this.#activeThumbnail) {
+          this.#activeThumbnail.style.visibility = '';
+          this.#activeThumbnail = null;
+        }
+      });
+
       if (lastFocused && typeof lastFocused.focus === 'function') {
-        lastFocused.focus();
+        try {
+          lastFocused.focus({ preventScroll: true });
+        } catch {
+          lastFocused.focus();
+        }
       }
     }
 
     #blockInertialScrolling() {
-      // Keep overflow hidden temporarily to prevent the scroll boundary from moving
       document.documentElement.style.overflow = 'hidden';
-
+      if (this.#inertiaCleanup) {
+        this.#inertiaCleanup();
+      }
+      this.#inertiaBlockActive = true;
       let scrollTimer = null;
       const startedAt = window.performance.now();
 
       const blockScroll = (e) => {
-        // Block all wheels
         e.preventDefault();
-
         if (scrollTimer) {
           clearTimeout(scrollTimer);
         }
-
-        // Safety timeout to prevent locking scroll indefinitely (2s max)
         if (
           window.performance.now() - startedAt >
           CLOSE_SCROLL_LOCK_MAX_DURATION
@@ -3479,8 +4118,6 @@
           cleanup();
           return;
         }
-
-        // If no new wheel event happens within 100ms, the trackpad has settled entirely
         scrollTimer = setTimeout(cleanup, CLOSE_SCROLL_LOCK_IDLE_DELAY);
       };
 
@@ -3488,207 +4125,131 @@
         window.removeEventListener('wheel', blockScroll, { passive: false });
         if (scrollTimer) {
           clearTimeout(scrollTimer);
+          scrollTimer = null;
         }
-        // Document overflow is unlocked
-        document.documentElement.style.overflow = '';
+        this.#inertiaBlockActive = false;
+        this.#inertiaCleanup = null;
+        this.#tryUnlockDocumentOverflow();
       };
 
-      // We must use non-passive event listener to allow preventDefault
+      this.#inertiaCleanup = cleanup;
       window.addEventListener('wheel', blockScroll, { passive: false });
-
-      // Fallback cleanup if the user doesn't scroll at all after close fires
       scrollTimer = setTimeout(cleanup, CLOSE_SCROLL_LOCK_IDLE_DELAY);
     }
 
-    /**
-     * Navigates to the previous image in the current collection.
-     */
+    #resetCalibrationState() {
+      if (this.#pendingCalibrationListener) {
+        window.removeEventListener('wheel', this.#pendingCalibrationListener);
+        this.#pendingCalibrationListener = null;
+      }
+      if (this.calibrationActive && this.nodes && this.nodes.calibration) {
+        this.#cleanupCalibrationHandlers();
+        this.#removeCalibrationNodes();
+        this.calibrationActive = false;
+        this.calibrationSource = null;
+      }
+    }
+
     prev() {
-      const currentCollection = this.collections[this.state.collectionIndex];
-      if (!currentCollection || this.state.itemIndex <= 0) {
-        return;
-      }
-      this.state.itemIndex--;
-      this.#animateSlide(-1, () => this.#loadItem());
+      this.#navigateByDirection(-1);
     }
 
-    /**
-     * Navigates to the next image in the current collection.
-     */
     next() {
-      const currentCollection = this.collections[this.state.collectionIndex];
-      if (
-        !currentCollection ||
-        this.state.itemIndex >= currentCollection.items.length - 1
-      ) {
-        return;
-      }
-      this.state.itemIndex++;
-      this.#animateSlide(1, () => this.#loadItem());
-    }
-
-    #updateNavVisibility() {
-      const currentCollection = this.collections[this.state.collectionIndex];
-      if (!currentCollection) {
-        return;
-      }
-      const count = currentCollection.items.length;
-      const index = this.state.itemIndex;
-
-      if (this.nodes.prevBtn) {
-        this.nodes.prevBtn.style.display = index > 0 ? '' : 'none';
-      }
-      if (this.nodes.nextBtn) {
-        this.nodes.nextBtn.style.display = index < count - 1 ? '' : 'none';
-      }
-    }
-
-    #setActiveThumbnail(element) {
-      if (this.#activeThumbnail && this.#activeThumbnail !== element) {
-        this.#activeThumbnail.style.visibility = '';
-      }
-      this.#activeThumbnail = element;
-    }
-
-    #updateLoadStatus(item, currentCollection) {
-      this.nodes.imgNode.style.opacity = '0';
-      this.nodes.imgNode.src = '';
-      this.nodes.counter.textContent = `${this.state.itemIndex + 1} / ${
-        currentCollection.items.length
-      }`;
-      this.#updateCaption(item.caption);
-
-      if (this.liveRegion) {
-        this.liveRegion.textContent = `Image ${this.state.itemIndex + 1} of ${
-          currentCollection.items.length
-        }${item.caption ? ': ' + item.caption : ''}`;
-      }
-    }
-
-    #bindImageNode(node, safeSrc, slideDir) {
-      node.onload = null;
-      node.onerror = null;
-
-      node.style.opacity = '0';
-      node.src = '';
-
-      node.onload = () => {
-        node.onload = null;
-
-        requestAnimationFrame(() => {
-          this.#fitImageToViewport();
-          this.#playSlideIn(slideDir);
-        });
-      };
-
-      node.onerror = () => {
-        node.src = '';
-        this.#updateCaption('Failed to load image');
-        node.style.opacity = '1';
-        this.#openTransitionInProgress = false;
-      };
-
-      node.src = safeSrc;
-      if (/\.svg($|\?)/i.test(safeSrc)) {
-        node.classList.add('spot-svg');
-        // Security: SVG files should be served with strict CSP headers.
-        // For additional protection, consider:
-        // 1. Using CSP: img-src 'self' data:;
-        // 2. Sanitizing SVG content server-side before serving
-        // 3. Converting SVG to PNG/CBW on the server
-      } else {
-        node.classList.remove('spot-svg');
-      }
-
-      if (
-        node.complete &&
-        node.naturalWidth &&
-        typeof node.onload === 'function'
-      ) {
-        node.onload();
-      }
+      this.#navigateByDirection(1);
     }
 
     #loadItem() {
-      const currentCollection = this.collections[this.state.collectionIndex];
-      if (!currentCollection) {
+      const collection = this.collections[this.state.collectionIndex];
+      if (!collection) {
         return;
       }
-      const item = currentCollection.items[this.state.itemIndex];
+      const item = collection.items[this.state.itemIndex];
       if (!item) {
         return;
       }
 
       this.#setActiveThumbnail(item.el);
-
-      // Capture requested slide direction immediately so rapid successive
-      // navigations do not lose the intended animation direction.
-      const slideDir = this.#pendingSlideDir || 0;
-      this.#pendingSlideDir = 0;
-
       this.#resetRenderState();
-      this.#updateNavVisibility();
-      this.#updateLoadStatus(item, currentCollection);
+      this.#syncUiForIndex(this.state.itemIndex);
 
       const safeSrc = this.#getSafeImageUrl(item.src);
       if (!safeSrc) {
         this.#updateCaption('Invalid image URL');
-        this.#openTransitionInProgress = false;
-        if (this.liveRegion) {
-          this.liveRegion.textContent = 'Invalid image URL blocked for safety.';
-        }
+        this.#setPhase(PHASE.IDLE);
+        this.#showUi();
+        this.#announce('Invalid image URL blocked for safety.');
         return;
       }
 
-      // Load image directly into the overlay image node. This is simpler
-      // and avoids some preload/CORS race conditions with separate Image().
-      this.#bindImageNode(this.nodes.imgNode, safeSrc, slideDir);
+      const img = this.nodes.imgNode;
+      img.onload = null;
+      img.onerror = null;
+      img.style.opacity = '0';
+      this.#toggleSvgClass(img, safeSrc);
+
+      img.onload = () => {
+        img.onload = null;
+        requestAnimationFrame(() => {
+          if (this.#phase !== PHASE.OPENING) {
+            return;
+          }
+          this.#fitImageToViewport();
+          this.#startOpenTransition(this.#openThumbnailSnapshot);
+          this.#prefetchAdjacentItems(this.state.itemIndex);
+        });
+      };
+
+      img.onerror = () => {
+        img.onerror = null;
+        this.#updateCaption('Failed to load image');
+        img.style.opacity = '1';
+        this.#setPhase(PHASE.IDLE);
+        this.#showUi();
+      };
+
+      img.src = safeSrc;
+      if (img.complete && img.naturalWidth > 0 && typeof img.onload === 'function') {
+        img.onload();
+      }
     }
 
-    #updateCaption(text) {
-      if (!this.nodes || !this.nodes.caption) {
-        return;
-      }
-      const val = (text || '').trim();
-      if (!val) {
-        // No caption detected: hide caption element entirely
-        this.nodes.caption.textContent = '';
-        this.nodes.caption.classList.add('spot-caption-empty');
-        this.nodes.caption.style.display = 'none';
-      } else {
-        // Show caption
-        this.nodes.caption.textContent = val;
-        this.nodes.caption.classList.remove('spot-caption-empty');
-        this.nodes.caption.style.display = '';
-      }
-    }
+    // --- Render Loop, Zoom & Pan ---
 
     #resetRenderState() {
-      this.state.scale = 1;
-      this.state.baseScale = 1;
+      this.state.scale = MIN_SCALE;
+      this.state.baseScale = MIN_SCALE;
       this.state.translateX = 0;
       this.state.translateY = 0;
-      this.renderState.scale = 1;
+      this.renderState.scale = MIN_SCALE;
       this.renderState.translateX = 0;
       this.renderState.translateY = 0;
-      this.#baseRectCache = null;
+      this.#currentSwipeRadius = 0;
+      this.#currentSwipeBgOpacity = 1;
       this.#renderActive = false;
       this.#resetNodeOpacities();
-      if (this.#rafId) {
+      if (this.#rafId !== null) {
         cancelAnimationFrame(this.#rafId);
         this.#rafId = null;
       }
     }
 
-    get #fadeableNodes() {
-      return this.#fadeableNodesCache || [];
+    #resetZoomImmediate() {
+      this.state.scale = MIN_SCALE;
+      this.state.translateX = 0;
+      this.state.translateY = 0;
+      this.renderState.scale = MIN_SCALE;
+      this.renderState.translateX = 0;
+      this.renderState.translateY = 0;
+      this.#renderActive = false;
+      if (this.#rafId !== null) {
+        cancelAnimationFrame(this.#rafId);
+        this.#rafId = null;
+      }
+      this.#applyTransform({ immediate: true });
     }
 
-    /**
-     * Resets opacity on all fadeable UI nodes to their default CSS values.
-     */
     #resetNodeOpacities() {
-      this.#fadeableNodes.forEach((node) => {
+      (this.#fadeableNodesCache || []).forEach((node) => {
         if (node) {
           node.style.opacity = '';
         }
@@ -3696,7 +4257,7 @@
     }
 
     #startRenderLoop() {
-      if (this.#rafId) {
+      if (this.#rafId !== null) {
         return;
       }
       this.#renderActive = true;
@@ -3709,7 +4270,6 @@
         this.#rafId = null;
         return;
       }
-
       const now = window.performance.now();
       const dt =
         Math.min(now - (this.#lastRenderTime || now), MAX_FRAME_DT) /
@@ -3717,333 +4277,155 @@
       this.#lastRenderTime = now;
 
       const { scale, translateX, translateY } = this.state;
-      const renderState = this.renderState;
-
-      // Time-based lerp: 1 - exp(-decay * dt)
-      // Higher decay = snappier animation, lower = smoother
+      const rs = this.renderState;
       const f = 1 - Math.exp(-LERP_DECAY * dt);
+      rs.scale += (scale - rs.scale) * f;
+      rs.translateX += (translateX - rs.translateX) * f;
+      rs.translateY += (translateY - rs.translateY) * f;
 
-      renderState.scale += (scale - renderState.scale) * f;
-      renderState.translateX += (translateX - renderState.translateX) * f;
-      renderState.translateY += (translateY - renderState.translateY) * f;
+      if (
+        Math.abs(scale - rs.scale) < CONVERGENCE_SCALE &&
+        Math.abs(translateX - rs.translateX) < CONVERGENCE_TRANSLATE &&
+        Math.abs(translateY - rs.translateY) < CONVERGENCE_TRANSLATE
+      ) {
+        rs.scale = scale;
+        rs.translateX = translateX;
+        rs.translateY = translateY;
+        this.#renderActive = false;
+      }
 
-      this.#checkConvergence(scale, translateX, translateY, renderState);
-
-      // Apply
-      if (this.nodes.transform) {
+      if (this.nodes && this.nodes.transform) {
         this.nodes.transform.style.transition = 'none';
-        this.nodes.transform.style.transform = `translate(${renderState.translateX}px, ${renderState.translateY}px) scale(${renderState.scale})`;
-        this.#updateZoomDisplay(renderState.scale);
-
-        this.#updateSwipeAnimation(renderState.translateY);
-
-        const img = this.nodes.imgNode;
-        img.style.cursor =
-          Math.abs(renderState.scale - (this.state.baseScale || 1)) >
-            CURSOR_SCALE_THRESHOLD ||
-          Math.abs(renderState.translateX) > 1 ||
-          Math.abs(renderState.translateY) > 1
-            ? 'grab'
-            : 'zoom-out';
+        this.nodes.transform.style.transform = `translate3d(${rs.translateX}px, ${rs.translateY}px, 0) scale(${rs.scale})`;
+        this.#updateZoomDisplay(rs.scale);
+        this.#updateSwipeVisuals(rs.translateY);
+        this.#updateCursor(rs);
       }
 
-      if (this.#renderActive) {
-        // Add DoS protection: limit render loop execution frequency
-        // Use setTimeout with minimum delay to prevent excessive CPU usage
-        this.#rafId = requestAnimationFrame(() => this.#renderLoop());
-      } else {
-        this.#rafId = null;
-      }
+      this.#rafId = this.#renderActive
+        ? requestAnimationFrame(() => this.#renderLoop())
+        : null;
     }
 
-    #shouldAnimateSwipe(translateY) {
-      const isZoomedOut =
-        Math.abs(this.state.scale - (this.state.baseScale || 1)) <
-        PAN_THRESHOLD;
-      return (
-        this.state.open &&
-        this.#swipeIntent &&
-        (isZoomedOut || this.#trackpadSwipeToClose) &&
-        Number.isFinite(translateY)
-      );
+    #updateCursor(rs) {
+      if (!this.nodes || !this.nodes.imgNode) {
+        return;
+      }
+      const zoomed =
+        rs.scale > MIN_SCALE + ZOOM_IDLE_EPSILON ||
+        Math.abs(rs.translateX) > 1 ||
+        Math.abs(rs.translateY) > 1;
+      this.nodes.imgNode.style.cursor = zoomed ? 'grab' : 'default';
     }
 
     #clearSwipeAnimationEffects() {
       this.#resetNodeOpacities();
+      this.#currentSwipeRadius = 0;
+      this.#currentSwipeBgOpacity = 1;
       if (this.nodes && this.nodes.imgNode) {
         this.nodes.imgNode.style.borderRadius = '';
       }
     }
 
-    #applySwipeAnimationOpacity(absY, bgProgress) {
-      const uiProgress = Math.min(
-        1,
-        absY / (SWIPE_CLOSE_DIVISOR / SWIPE_CLOSE_UI_PROGRESS_RATIO),
-      );
-      const uiOpacity = Math.max(0, 1 - uiProgress);
-      const bgOpacity = Math.max(0, 1 - bgProgress);
-
-      this.#fadeableNodes.forEach((node) => {
-        if (node && node !== this.nodes.bg && node !== this.nodes.imgNode) {
-          node.style.opacity = String(uiOpacity);
+    #updateSwipeVisuals(translateY) {
+      if (this.#phase !== PHASE.SWIPE_CLOSE || !Number.isFinite(translateY)) {
+        if (this.#currentSwipeRadius > 0 || this.#currentSwipeBgOpacity < 1) {
+          this.#clearSwipeAnimationEffects();
         }
-      });
-      if (this.nodes.bg) {
-        this.nodes.bg.style.opacity = String(bgOpacity);
-      }
-    }
-
-    #applySwipeAnimationTransform(morphProgress) {
-      // Keep the pre-threshold feel unchanged, but continue shrinking smoothly
-      // until the close trigger distance to avoid a "scale freeze" mid-swipe.
-      const maxScaleReduction =
-        SWIPE_SCALE_REDUCTION_BASE * SWIPE_CLOSE_TRIGGER_MULTIPLIER;
-      const scaleOffset = Math.max(0, 1 - morphProgress * maxScaleReduction);
-      if (this.nodes.transform) {
-        this.nodes.transform.style.transform = `translate3d(${this.renderState.translateX}px, ${this.renderState.translateY}px, 0) scale(${this.renderState.scale * scaleOffset})`;
-      }
-    }
-
-    #applySwipeAnimationRadius(bgProgress) {
-      let targetRadius = 0;
-      const item =
-        this.collections[this.state.collectionIndex]?.items[
-          this.state.itemIndex
-        ];
-      if (item && item.el) {
-        const style = window.getComputedStyle(item.el);
-        const rawRadius = parseFloat(style.borderRadius);
-        if (!isNaN(rawRadius)) {
-          targetRadius = rawRadius;
-        }
-      }
-      if (targetRadius === 0) {
-        targetRadius = SWIPE_THUMBNAIL_RADIUS_FALLBACK;
-      }
-
-      if (this.nodes.imgNode) {
-        this.nodes.imgNode.style.borderRadius = `${targetRadius * bgProgress}px`;
-      }
-    }
-
-    #updateSwipeAnimation(translateY) {
-      if (!this.#shouldAnimateSwipe(translateY)) {
-        this.#clearSwipeAnimationEffects();
         return;
       }
-
-      // Image itself does never become transparent during swipe
-      // Only UI disappears fast when dragged away from center
       const absY = Math.abs(translateY);
       const bgProgress = Math.min(1, absY / SWIPE_DOWN_THRESHOLD);
       const morphProgress = Math.min(
         1,
         absY / (SWIPE_DOWN_THRESHOLD * SWIPE_CLOSE_TRIGGER_MULTIPLIER),
       );
+      const uiProgress = Math.min(
+        1,
+        absY / (SWIPE_CLOSE_DIVISOR / SWIPE_CLOSE_UI_PROGRESS_RATIO),
+      );
+      const uiOpacity = Math.max(0, 1 - uiProgress);
+      const bgOpacity = Math.max(0, 1 - bgProgress);
+      this.#currentSwipeBgOpacity = bgOpacity;
 
-      this.#applySwipeAnimationOpacity(absY, bgProgress);
-      this.#applySwipeAnimationTransform(morphProgress);
-      this.#applySwipeAnimationRadius(bgProgress);
-    }
-
-    #handleVerticalPointerSwipeMove(e) {
-      const dx = e.clientX - this.#dragLast.x;
-      const dy = e.clientY - this.#dragLast.y;
-      const dt =
-        window.performance.now() -
-        (this.#dragLast.time || window.performance.now());
-
-      if (dt > 0) {
-        this.#dragVelocity.y = dy / dt;
-      }
-
-      const { dx: dDx, dy: dDy } = this.#applyFriction(dx, dy);
-
-      this.state.translateX += dDx;
-      this.state.translateY += dDy;
-
-      this.#dragLast.x = e.clientX;
-      this.#dragLast.y = e.clientY;
-      this.#dragLast.time = window.performance.now();
-      this.#startRenderLoop();
-    }
-
-    #handleTouchSwipeCloseMove(e) {
-      if (
-        e.pointerType !== 'touch' ||
-        Math.abs(this.state.scale - (this.state.baseScale || 1)) >=
-          PAN_THRESHOLD
-      ) {
-        return false;
-      }
-
-      const dx = e.clientX - this.#dragLast.x;
-      const dy = e.clientY - this.#dragLast.y;
-      if (Math.abs(dy) <= Math.abs(dx)) {
-        return false;
-      }
-
-      this.#isVerticalSwipe = true;
-      this.#swipeIntent = true;
-
-      const { dx: dDx, dy: dDy } = this.#applyFriction(dx, dy);
-
-      this.state.translateY += dDy;
-      this.state.translateX += dDx;
-
-      const dt =
-        window.performance.now() -
-        (this.#dragLast.time || window.performance.now());
-      if (dt > 0) {
-        this.#dragVelocity.x = dx / dt;
-        this.#dragVelocity.y = dy / dt;
-      }
-
-      this.#dragLast.x = e.clientX;
-      this.#dragLast.y = e.clientY;
-      this.#dragLast.time = window.performance.now();
-      this.#startRenderLoop();
-      return true;
-    }
-
-    /**
-     * Sets opacity on all fadeable UI nodes.
-     * @param {number} opacity - Value between 0 and 1
-     */
-    #setNodeOpacities(opacity) {
-      const opacityStr = String(opacity);
-      this.#fadeableNodes.forEach((node) => {
-        if (node) {
-          node.style.opacity = opacityStr;
+      (this.#fadeableNodesCache || []).forEach((node) => {
+        if (node && node !== this.nodes.bg) {
+          node.style.opacity = String(uiOpacity);
         }
       });
-    }
+      if (this.nodes.bg) {
+        this.nodes.bg.style.opacity = String(bgOpacity);
+      }
 
-    #checkConvergence(scale, translateX, translateY, renderState) {
-      if (
-        Math.abs(scale - renderState.scale) < CONVERGENCE_SCALE &&
-        Math.abs(translateX - renderState.translateX) < CONVERGENCE_TRANSLATE &&
-        Math.abs(translateY - renderState.translateY) < CONVERGENCE_TRANSLATE
-      ) {
-        renderState.scale = scale;
-        renderState.translateX = translateX;
-        renderState.translateY = translateY;
-        this.#renderActive = false;
-        // Reset swipe intent when animation settles (e.g. bounce back complete)
-        if (Math.abs(translateY) < 1) {
-          this.#swipeIntent = false;
+      const maxScaleRed =
+        SWIPE_SCALE_REDUCTION_BASE * SWIPE_CLOSE_TRIGGER_MULTIPLIER;
+      const scaleOffset = Math.max(0, 1 - morphProgress * maxScaleRed);
+      const effectiveScale = this.renderState.scale * scaleOffset;
+      this.nodes.transform.style.transform = `translate3d(${this.renderState.translateX}px, ${this.renderState.translateY}px, 0) scale(${effectiveScale})`;
+
+      let targetRadius = SWIPE_THUMBNAIL_RADIUS_FALLBACK;
+      const item = this.#getCollectionItem(
+        this.state.collectionIndex,
+        this.state.itemIndex,
+      );
+      if (item && item.el) {
+        const rawRadius = Number.parseFloat(
+          window.getComputedStyle(item.el).borderRadius,
+        );
+        if (Number.isFinite(rawRadius) && rawRadius > 0) {
+          targetRadius = rawRadius;
         }
       }
-    }
-
-    #fitImageToViewport() {
-      const img = this.nodes && this.nodes.imgNode;
-      if (!img) {
-        return;
+      this.#currentSwipeRadius = targetRadius * bgProgress;
+      if (this.nodes.imgNode) {
+        const safeScale = Math.max(SCALE_EPSILON, effectiveScale);
+        this.nodes.imgNode.style.borderRadius = `${(this.#currentSwipeRadius / safeScale).toFixed(FLOAT_PRECISION)}px`;
       }
-      const viewportWidth = Math.max(window.innerWidth, 1);
-      const viewportHeight = Math.max(window.innerHeight, 1);
-      const intrinsicWidth = img.naturalWidth || img.width || img.clientWidth;
-      const intrinsicHeight =
-        img.naturalHeight || img.height || img.clientHeight;
-      if (!intrinsicWidth || !intrinsicHeight) {
-        return;
-      }
-
-      const scaleW = viewportWidth / intrinsicWidth;
-      const scaleH = viewportHeight / intrinsicHeight;
-      const viewportLandscape = viewportWidth >= viewportHeight;
-
-      let baseScale;
-
-      if (viewportLandscape) {
-        // Desktop / Landscape
-        // Use Contain logic (fit fully inside), but cap at 1.0 to avoid upscaling small images by default.
-        baseScale = Math.min(scaleW, scaleH, 1);
-      } else {
-        // Mobile / Portrait
-        // Use Contain logic (fit fully inside), but allow upscaling for small images.
-        baseScale = Math.min(scaleW, scaleH);
-      }
-
-      baseScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE_FIT, baseScale));
-      this.state.baseScale = baseScale;
-      this.state.scale = baseScale;
-      this.state.translateX = 0;
-      this.state.translateY = 0;
-      this.renderState.scale = baseScale;
-      this.renderState.translateX = 0;
-      this.renderState.translateY = 0;
     }
 
     #applyTransform(options = {}) {
-      const immediate = options.immediate || !this.state.open;
       if (!this.nodes || !this.nodes.transform) {
         return;
       }
-
       const { scale, translateX, translateY } = this.state;
-      const wrapper = this.nodes.transform;
-
-      if (immediate) {
-        wrapper.style.transition = 'none';
-      } else {
-        wrapper.style.transition = ''; // Use CSS default
-      }
-
-      wrapper.style.transform = `translate(${translateX}px, ${translateY}px) scale(${scale})`;
+      this.nodes.transform.style.transition = options.immediate ? 'none' : '';
+      this.nodes.transform.style.transform = `translate3d(${translateX}px, ${translateY}px, 0) scale(${scale})`;
       this.#updateZoomDisplay(scale);
-
-      const img = this.nodes.imgNode;
-      img.style.cursor =
-        Math.abs(scale - (this.state.baseScale || 1)) >
-          CURSOR_SCALE_THRESHOLD ||
-        Math.abs(translateX) > 1 ||
-        Math.abs(translateY) > 1
-          ? 'grab'
-          : 'zoom-out';
+      this.#updateCursor(this.state);
     }
 
     #updateZoomDisplay(scale) {
       if (!this.nodes || !this.nodes.zoomDisplay) {
         return;
       }
-      const pct = Math.round((scale || 1) * PERCENTAGE);
+      const safeScale = Number.isFinite(scale) && scale > 0 ? scale : MIN_SCALE;
+      const pct = Math.round(safeScale * PERCENTAGE);
       this.nodes.zoomDisplay.textContent = `${pct}%`;
       this.nodes.zoomDisplay.title = `Reset zoom (${pct}%)`;
     }
 
-    /**
-     * Zooms the image by a given factor, centered on the viewport.
-     * @param {number} factor - Zoom multiplier (>1 zooms in, <1 zooms out)
-     */
     #zoomBy(factor) {
-      this.#handleUserActivity();
-      this.state.scale = Math.min(
-        MAX_SCALE,
-        Math.max(MIN_SCALE, this.state.scale * factor),
-      );
+      if (!Number.isFinite(factor) || factor <= 0) {
+        return;
+      }
+      if (this.#carousel.active) {
+        this.#abortCarouselToAnchor();
+      }
+      this.state.scale = clamp(this.state.scale * factor, MIN_SCALE, MAX_SCALE);
+      this.#constrainAndSync();
       this.#startRenderLoop();
     }
 
-    /**
-     * Resets the zoom to the base scale and centers the image.
-     */
     #resetZoom() {
-      this.#handleUserActivity();
-      this.state.scale = this.state.baseScale || 1;
+      if (this.#carousel.active) {
+        this.#abortCarouselToAnchor();
+      }
+      this.state.scale = MIN_SCALE;
       this.state.translateX = 0;
       this.state.translateY = 0;
       this.#startRenderLoop();
     }
 
-    /**
-     * Applies rubber-band friction to dx/dy when approaching screen edges.
-     * Prevents the image from flying offscreen during swipe-to-close gestures.
-     * @param {number} dx - Raw horizontal delta
-     * @param {number} dy - Raw vertical delta
-     * @returns {{dx: number, dy: number}} Damped deltas
-     */
     #applyFriction(dx, dy) {
       let dDy = dy;
       let dDx = dx;
@@ -4052,138 +4434,230 @@
       const maxY = window.innerHeight / FRICTION_Y_MAX;
       const maxX = window.innerWidth / FRICTION_X_SCALE;
 
-      // Vertical friction: rubber band at top edge (translateY < 0)
       if (ty + dDy < 0) {
-        const dampen = Math.max(
-          FRICTION_DAMPEN_MIN,
-          Math.exp((ty + dDy) / FRICTION_EXP_SCALE),
-        );
-        dDy *= dampen * FRICTION_MULTIPLIER;
+        dDy *=
+          Math.max(FRICTION_DAMPEN_MIN, Math.exp((ty + dDy) / FRICTION_EXP_SCALE)) *
+          FRICTION_MULTIPLIER;
       } else if (ty + dDy > maxY) {
         const overflow = ty + dDy - maxY;
-        const dampen = Math.max(
-          FRICTION_DAMPEN_MIN,
-          Math.exp(-overflow / FRICTION_EXP_SCALE),
-        );
-        dDy *= dampen * FRICTION_MULTIPLIER;
+        dDy *=
+          Math.max(FRICTION_DAMPEN_MIN, Math.exp(-overflow / FRICTION_EXP_SCALE)) *
+          FRICTION_MULTIPLIER;
       }
-
-      // Horizontal friction: strong exponential pull-back
-      const dampenX = Math.max(
-        FRICTION_X_MIN,
-        Math.exp(-Math.abs(tx + dDx) / maxX),
-      );
-      dDx *= dampenX * FRICTION_X_MULTIPLIER;
-
+      dDx *=
+        Math.max(FRICTION_X_MIN, Math.exp(-Math.abs(tx + dDx) / maxX)) *
+        FRICTION_X_MULTIPLIER;
       return { dx: dDx, dy: dDy };
     }
 
-    /**
-     * Constrains the image translation to keep at least MIN_VISIBLE_RATIO visible.
-     * Prevents the image from being panned completely out of view.
-     */
     #constrainAndSync() {
-      const { naturalWidth, naturalHeight } = this.nodes.imgNode;
-      const { clientWidth, clientHeight } = this.nodes.canvas;
-      const currentW = naturalWidth * this.state.scale;
-      const currentH = naturalHeight * this.state.scale;
-
-      const limitX =
-        clientWidth * CENTER_OFFSET +
-        currentW * (CENTER_OFFSET - MIN_VISIBLE_RATIO);
-      const limitY =
-        clientHeight * CENTER_OFFSET +
-        currentH * (CENTER_OFFSET - MIN_VISIBLE_RATIO);
-
-      this.state.translateX = Math.min(
-        limitX,
-        Math.max(-limitX, this.state.translateX),
-      );
-      this.state.translateY = Math.min(
-        limitY,
-        Math.max(-limitY, this.state.translateY),
-      );
+      const canvasRect = this.#getCanvasRect();
+      const cw = canvasRect.width;
+      const ch = canvasRect.height;
+      if (this.state.scale < MIN_SCALE) {
+        const limitX = cw * CENTER_OFFSET;
+        const limitY = ch * CENTER_OFFSET;
+        this.state.translateX = clamp(this.state.translateX, -limitX, limitX);
+        this.state.translateY = clamp(this.state.translateY, -limitY, limitY);
+        return;
+      }
+      const currentW = this.state.fittedWidth * this.state.scale;
+      const currentH = this.state.fittedHeight * this.state.scale;
+      const limitX = Math.max(0, (currentW - cw) * CENTER_OFFSET);
+      const limitY = Math.max(0, (currentH - ch) * CENTER_OFFSET);
+      this.state.translateX = clamp(this.state.translateX, -limitX, limitX);
+      this.state.translateY = clamp(this.state.translateY, -limitY, limitY);
     }
 
-    /**
-     * Zooms the image while keeping a specific point anchored under the cursor.
-     * Used for pinch-to-zoom and scroll-wheel zoom gestures.
-     * @param {number} factor - Zoom multiplier
-     * @param {number} clientX - X coordinate of the anchor point
-     * @param {number} clientY - Y coordinate of the anchor point
-     */
+    #isPositiveFinite(value) {
+      return Number.isFinite(value) && value > 0;
+    }
+
+    #getValidZoomMetrics(factor, clientX, clientY) {
+      const inputsValid =
+        this.#isPositiveFinite(factor) &&
+        Number.isFinite(clientX) &&
+        Number.isFinite(clientY);
+      const baseW = this.state.fittedWidth;
+      const baseH = this.state.fittedHeight;
+      const rScale = this.renderState.scale;
+      const sizeValid =
+        this.#isPositiveFinite(baseW) &&
+        this.#isPositiveFinite(baseH) &&
+        this.#isPositiveFinite(rScale);
+      if (!inputsValid || !sizeValid) {
+        return null;
+      }
+      const canvasRect = this.#getCanvasRect();
+      if (
+        !this.#isPositiveFinite(canvasRect.width) ||
+        !this.#isPositiveFinite(canvasRect.height)
+      ) {
+        return null;
+      }
+      return { baseW, baseH, rScale, canvasRect };
+    }
+
     #zoomAtPoint(factor, clientX, clientY) {
-      this.#handleUserActivity();
-      this.#swipeIntent = false;
-      this.#trackpadSwipeToClose = false;
+      const metrics = this.#getValidZoomMetrics(factor, clientX, clientY);
+      if (!metrics) {
+        return;
+      }
+      const { baseW, baseH, rScale, canvasRect } = metrics;
+      const rTx = Number.isFinite(this.renderState.translateX)
+        ? this.renderState.translateX
+        : 0;
+      const rTy = Number.isFinite(this.renderState.translateY)
+        ? this.renderState.translateY
+        : 0;
+      const centerX = canvasRect.left + canvasRect.width * CENTER_OFFSET;
+      const centerY = canvasRect.top + canvasRect.height * CENTER_OFFSET;
+      const rectW = baseW * rScale;
+      const rectH = baseH * rScale;
+      const relX = (clientX - (centerX + rTx - rectW * CENTER_OFFSET)) / rectW;
+      const relY = (clientY - (centerY + rTy - rectH * CENTER_OFFSET)) / rectH;
 
-      const rScale = this.renderState.scale || 1;
-      const rTx = this.renderState.translateX || 0;
-      const rTy = this.renderState.translateY || 0;
-
-      // To avoid layout thrashing, we cache the un-transformed base bounding Box
-      // of the node ONCE and then calculate its position via math for subsequent frames.
-      // This exactly mirrors getBoundingClientRect() but costs 0 layout cycles.
-      if (!this.#baseRectCache) {
-        const node = this.nodes.transform || this.nodes.imgNode;
-        const domRect = node.getBoundingClientRect();
-        this.#baseRectCache = {
-          width: domRect.width / rScale,
-          height: domRect.height / rScale,
-          cx: domRect.left + domRect.width * CENTER_OFFSET - rTx,
-          cy: domRect.top + domRect.height * CENTER_OFFSET - rTy,
-        };
+      const minScale =
+        this.#phase === PHASE.PINCHING ? MIN_PINCH_SCALE : MIN_SCALE;
+      const newScale = clamp(this.state.scale * factor, minScale, MAX_SCALE);
+      const targetTx =
+        clientX - centerX - baseW * newScale * (relX - CENTER_OFFSET);
+      const targetTy =
+        clientY - centerY - baseH * newScale * (relY - CENTER_OFFSET);
+      if (
+        !Number.isFinite(newScale) ||
+        !Number.isFinite(targetTx) ||
+        !Number.isFinite(targetTy)
+      ) {
+        return;
       }
 
-      const base = this.#baseRectCache;
-      const rectWidth = base.width * rScale;
-      const rectHeight = base.height * rScale;
-      // Reverse-engineer the left/top edges based on center and new dimensions
-      const rectLeft = base.cx + rTx - rectWidth * CENTER_OFFSET;
-      const rectTop = base.cy + rTy - rectHeight * CENTER_OFFSET;
-
-      const imgCx = clientX - rectLeft;
-      const imgCy = clientY - rectTop;
-
-      // Calculate delta based on rendered state (what user sees)
-      const relX = imgCx / rectWidth;
-      const relY = imgCy / rectHeight;
-
-      // Update TARGET scale
-      const prevTargetScale = this.state.scale;
-      const newTargetScale = Math.min(
-        MAX_SCALE,
-        Math.max(MIN_SCALE, prevTargetScale * factor),
-      );
-
-      // Calculate new TARGET translation
-      // We want the point (relX, relY) to be at (clientX, clientY) in the new target state.
-      // Formula: tx = clientX - ViewportCenter - Width_target * (relX - 0.5)
-      // Note: ViewportCenter is clientWidth/2, clientHeight/2
-      const { clientWidth, clientHeight } = this.nodes.canvas;
-      const { naturalWidth, naturalHeight } = this.nodes.imgNode;
-
-      const targetWidth = naturalWidth * newTargetScale;
-      const targetHeight = naturalHeight * newTargetScale;
-
-      const targetTx =
-        clientX -
-        clientWidth * CENTER_OFFSET -
-        targetWidth * (relX - CENTER_OFFSET);
-      const targetTy =
-        clientY -
-        clientHeight * CENTER_OFFSET -
-        targetHeight * (relY - CENTER_OFFSET);
-
+      this.state.scale = newScale;
       this.state.translateX = targetTx;
       this.state.translateY = targetTy;
-      this.state.scale = newTargetScale;
-
       this.#constrainAndSync();
       this.#startRenderLoop();
     }
 
-    // Programmatic helper to attach to external nodes (if needed)
+    // --- Keyboard & Focus Trap ---
+
+    #handleKeydown(e) {
+      if (
+        this.#phase === PHASE.CLOSED ||
+        this.#phase === PHASE.CLOSING ||
+        this.calibrationActive
+      ) {
+        return;
+      }
+      if (e.key === 'Escape' || e.key === 'Esc' || e.code === 'Escape') {
+        this.close();
+        return;
+      }
+      if (e.key === 'Tab') {
+        this.#handleDialogFocusTrap(e);
+        return;
+      }
+      if (this.#shouldIgnoreKeydown(e)) {
+        return;
+      }
+      this.#handleKeydownAction(e.code, e.key, e.key.toLowerCase());
+    }
+
+    #handleDialogFocusTrap(e) {
+      if (!this.nodes || !this.nodes.shell) {
+        return;
+      }
+      if (this.nodes.ui.classList.contains(CLASS_UI_HIDDEN)) {
+        this.#showUi();
+      }
+      const focusables = Array.from(
+        this.nodes.shell.querySelectorAll(
+          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter(
+        (el) =>
+          !el.hasAttribute('disabled') &&
+          window.getComputedStyle(el).display !== 'none',
+      );
+      if (!focusables.length) {
+        e.preventDefault();
+        return;
+      }
+      const idx = focusables.indexOf(document.activeElement);
+      let nextIdx = 0;
+      if (e.shiftKey) {
+        nextIdx = idx > 0 ? idx - 1 : focusables.length - 1;
+      } else {
+        nextIdx = idx >= 0 ? (idx + 1) % focusables.length : 0;
+      }
+      e.preventDefault();
+      focusables[nextIdx].focus();
+    }
+
+    #shouldIgnoreKeydown(e) {
+      if (!e || this.#isEditableTarget(e.target)) {
+        return true;
+      }
+      return Boolean(e.ctrlKey || e.altKey || e.metaKey);
+    }
+
+    #handleKeydownAction(code, key, kLower) {
+      if (this.#handleDirectionKey(code, kLower)) {
+        return;
+      }
+      if (this.#handleZoomKey(code, key)) {
+        return;
+      }
+      if (['Digit0', 'Numpad0'].includes(code) || ['0', ')'].includes(key)) {
+        this.#bumpUiHideTimer();
+        this.#resetZoom();
+        return;
+      }
+      if (code === 'KeyF' || kLower === 'f') {
+        this.#bumpUiHideTimer();
+        this.#toggleFullscreen();
+      }
+    }
+
+    #handleDirectionKey(code, kLower) {
+      if (
+        ['ArrowRight', 'KeyL', 'Right'].includes(code) ||
+        ['arrowright', 'right', 'l'].includes(kLower)
+      ) {
+        this.#bumpUiHideTimer();
+        this.next();
+        return true;
+      }
+      if (
+        ['ArrowLeft', 'KeyH', 'Left'].includes(code) ||
+        ['arrowleft', 'left', 'h'].includes(kLower)
+      ) {
+        this.#bumpUiHideTimer();
+        this.prev();
+        return true;
+      }
+      return false;
+    }
+
+    #handleZoomKey(code, key) {
+      if (['Equal', 'NumpadAdd'].includes(code) || ['+', '='].includes(key)) {
+        this.#bumpUiHideTimer();
+        this.#zoomBy(ZOOM_FACTOR);
+        return true;
+      }
+      if (
+        ['Minus', 'NumpadSubtract'].includes(code) ||
+        ['-', '_'].includes(key)
+      ) {
+        this.#bumpUiHideTimer();
+        this.#zoomBy(1 / ZOOM_FACTOR);
+        return true;
+      }
+      return false;
+    }
+
+    // --- Public Helpers & Teardown ---
+
     attachImage(imgEl, collectionIndex, itemIndex) {
       if (!(imgEl instanceof window.HTMLImageElement)) {
         this._reportError(
@@ -4204,108 +4678,59 @@
         );
         return;
       }
-
-      // Track the image for later cleanup
       this.#scannedImages.add(imgEl);
       this.#trackElement(imgEl);
-
       imgEl.dataset.spotlightCollection = String(safeCollectionIndex);
       imgEl.dataset.spotlightIndex = String(safeItemIndex);
       imgEl.style.cursor = 'zoom-in';
 
-      // Store and add listener
       const listener = (e) => {
         e.preventDefault();
         this.openCollection(safeCollectionIndex, safeItemIndex);
       };
-
-      // Clean up previous listener on the same element if it exists
       if (this.#attachedListeners.has(imgEl)) {
         imgEl.removeEventListener('click', this.#attachedListeners.get(imgEl));
       }
-
       this.#attachedListeners.set(imgEl, listener);
       imgEl.addEventListener('click', listener);
     }
 
-    /**
-     * Internal: Track an element using a WeakRef for later cleanup.
-     * @param {Element} el
-     */
     #trackElement(el) {
-      if (!el) {
-        return;
+      if (el && typeof WeakRef === 'function') {
+        this.#trackedElements.add(new WeakRef(el));
       }
-      this.#trackedElements.add(new WeakRef(el));
     }
 
-    /**
-     * Cleans up expired WeakRefs from the tracked elements set
-     * @private
-     */
     #cleanupExpiredWeakRefs() {
       if (typeof WeakRef !== 'function') {
         return;
       }
-
-      // Since we can't directly iterate WeakRefs, we need to recreate the set
-      // filtering out expired references
       const validRefs = [];
       for (const ref of this.#trackedElements) {
-        if (ref instanceof WeakRef) {
-          // Try to dereference - if it returns undefined, the object has been garbage collected
-          if (ref.deref() !== undefined) {
-            validRefs.push(ref);
-          }
-        } else {
-          // Non-WeakRef items are always valid
+        if (!(ref instanceof WeakRef) || ref.deref() !== undefined) {
           validRefs.push(ref);
         }
       }
-
-      // Replace the set with only valid references
       this.#trackedElements = new Set(validRefs);
     }
 
-    /**
-     * Periodically cleans up expired WeakRefs to prevent accumulation
-     * @private
-     */
     #scheduleWeakRefCleanup() {
-      // Schedule cleanup every 30 seconds to avoid constant overhead
-      // but still prevent accumulation over time
-      if (this.#weakRefCleanupTimer) {
-        clearTimeout(this.#weakRefCleanupTimer);
-        this.#pendingTimers.delete(this.#weakRefCleanupTimer);
-      }
-
+      this.#weakRefCleanupTimer = this.#clearTimer(this.#weakRefCleanupTimer);
       this.#weakRefCleanupTimer = this.#addTimer(() => {
         this.#cleanupExpiredWeakRefs();
-        // Continue scheduling cleanup
         this.#scheduleWeakRefCleanup();
-      }, WEAKREF_CLEANUP_INTERVAL); // 30 seconds
+      }, WEAKREF_CLEANUP_INTERVAL);
     }
 
-    /**
-     * Checks if styles are already injected
-     * @returns {boolean} Whether styles are already present
-     * @private
-     */
     #areStylesInjected() {
-      if (this.#cssInjected) {
-        const existing = document.getElementById('spotlight-styles');
-        if (existing && existing.tagName === 'STYLE') {
-          return true;
-        }
-      }
-      return false;
+      const existing = document.getElementById('spotlight-styles');
+      return Boolean(existing && existing.tagName === 'STYLE');
     }
 
     #injectStyles() {
       if (this.#areStylesInjected()) {
         return;
       }
-
       if (!document.head) {
         this._reportError(
           'injectStyles.noHead',
@@ -4313,23 +4738,29 @@
         );
         return;
       }
-
       try {
         const style = this.#createStyledElement(this.#getCSSContent());
         document.head.appendChild(style);
-
-        // Store reference to prevent recreation
-        this.#cssInjected = true;
       } catch (err) {
-        this.#handleStyleInjectionError(err);
+        this._reportError('injectStyles.append', err);
       }
     }
 
-    /**
-     * Gets the CSS content for injection
-     * @returns {string} The CSS content
-     * @private
-     */
+    #createStyledElement(cssContent) {
+      const style = create('style', {
+        id: 'spotlight-styles',
+        type: 'text/css',
+      });
+      const config = this.#getConfig();
+      const autoNonceEl = document.querySelector('script[nonce]');
+      const finalNonce = config.cspNonce || (autoNonceEl && autoNonceEl.nonce);
+      if (finalNonce) {
+        style.setAttribute('nonce', finalNonce);
+      }
+      style.appendChild(document.createTextNode(cssContent));
+      return style;
+    }
+
     #getCSSContent() {
       return `:root {
         --spot-bg: rgba(6,6,8,1);
@@ -4341,6 +4772,8 @@
         --spot-shadow: 0 10px 40px rgba(0,0,0,0.45);
         --spot-anim: 300ms cubic-bezier(.22,.9,.35,1);
         --spot-font: system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;
+        --spot-topbar-hide-y: -18px;
+        --spot-caption-hide-y: 18px;
       }
       @media (prefers-color-scheme: light) {
         :root {
@@ -4361,460 +4794,222 @@
           background: rgba(245,245,245,0.98);
         }
       }
-      #spot-overlay { all: initial; display:none; position:fixed; inset:0; z-index:2147483646; font-family:var(--spot-font); -webkit-font-smoothing:antialiased; touch-action:none; direction: ltr; }
+      #spot-overlay { all: initial; display:none; position:fixed; inset:0; z-index:2147483646; font-family:var(--spot-font); -webkit-font-smoothing:antialiased; touch-action:none; direction: ltr; pointer-events:auto; }
       #spot-overlay, #spot-overlay * { -webkit-user-select:none; user-select:none; }
-      #spot-overlay.spot-open { pointer-events:auto; }
-      #spot-bg { position:fixed; inset:0; background:var(--spot-bg); transition:opacity var(--spot-anim); opacity:0; }
-      #spot-shell { position:fixed; inset:0; pointer-events:none; }
+      #spot-bg { position:fixed; inset:0; background:var(--spot-bg); opacity:0; }
+      #spot-shell { position:fixed; inset:0; pointer-events:none; outline:none; }
       #spot-overlay.spot-open #spot-bg { opacity:1; }
       #spot-stage { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; z-index:2147483645; }
-      #spot-canvas { position:absolute; inset:0; overflow:hidden; pointer-events:auto; display:flex; align-items:center; justify-content:center; }
-      #spot-transform { will-change:transform; touch-action:none; transform-origin:center center; cursor:grab; transition: transform var(--spot-anim); -webkit-backface-visibility:hidden; backface-visibility:hidden; -webkit-perspective:1000px; perspective:1000px; -webkit-transform-style:preserve-3d; transform-style:preserve-3d; }
-      #spot-transform img { display:block; width:auto; height:auto; max-width:none; max-height:none; object-fit:contain; user-select:none; -webkit-user-drag:none; pointer-events:auto; transition:opacity 180ms ease; }
+      #spot-canvas { position:absolute; inset:0; overflow:hidden; pointer-events:auto; display:flex; align-items:center; justify-content:center; touch-action:none; }
+      #spot-pager-layer { position:absolute; inset:0; overflow:hidden; pointer-events:none; display:none; z-index:5; }
+      #spot-pager-track { position:absolute; inset:0; will-change:transform; transform:translate3d(0px, 0px, 0); }
+      .spot-pager-frame { position:absolute; top:0; height:100%; overflow:hidden; background:transparent; display:flex; align-items:center; justify-content:center; z-index:1; }
+      .spot-pager-img { width:auto; height:auto; max-width:100%; max-height:100%; object-fit:contain; object-position:center; display:block; user-select:none; -webkit-user-drag:none; pointer-events:none; }
+      #spot-transform { will-change:transform; touch-action:none; transform-origin:center center; cursor:default; }
+      #spot-transform img { display:block; width:auto; height:auto; max-width:none; max-height:none; object-fit:contain; user-select:none; -webkit-user-drag:none; pointer-events:auto; }
       #spot-img { image-rendering:auto; }
-      #spot-transform img.spot-svg { width:100%; height:auto; max-width:100vw; max-height:100vh; }
       .spot-nav { position:absolute; top:50%; transform:translateY(-50%); width:50px; height:50px; border-radius:50%; background:rgba(0,0,0,0.35); color:var(--spot-ui-fg); border:1px solid rgba(255,255,255,0.12); backdrop-filter:blur(0px); box-shadow:var(--spot-shadow); display:flex; align-items:center; justify-content:center; font-size:0; cursor:pointer; pointer-events:auto; opacity:1; transition:background var(--spot-anim), transform var(--spot-anim), opacity var(--spot-anim), backdrop-filter var(--spot-anim); z-index:2147483650; }
       #spot-overlay.spot-open .spot-nav { backdrop-filter:blur(6px); }
       .spot-nav svg { width:30px; height:30px; opacity:0.5; transition:opacity var(--spot-anim); }
       .spot-nav:hover { background: rgba(0,0,0,0.45); }
       .spot-nav:hover svg { opacity:1; }
+      .spot-nav:focus-visible, .spot-btn:focus-visible { outline: 2px solid var(--spot-ui-fg); outline-offset: -2px; }
       .spot-nav[data-dir="-1"] { left:22px; --nav-offset: -40px; }
       .spot-nav[data-dir="1"] { right:22px; --nav-offset: 40px; }
       #spot-ui { position:fixed; inset:0; pointer-events:none; display:flex; flex-direction:column; justify-content:space-between; gap:20px; z-index:2147483647; }
-      .spot-topbar, .spot-caption { pointer-events:auto; background:var(--spot-ui-bg); color:var(--spot-ui-fg);  box-shadow:var(--spot-shadow); backdrop-filter:blur(0px); transition: backdrop-filter var(--spot-anim); }
+      .spot-topbar, .spot-caption { pointer-events:auto; background:var(--spot-ui-bg); color:var(--spot-ui-fg); box-shadow:var(--spot-shadow); backdrop-filter:blur(0px); transition: backdrop-filter var(--spot-anim); }
       #spot-overlay.spot-open .spot-topbar, #spot-overlay.spot-open .spot-caption { backdrop-filter:blur(18px); }
       .spot-topbar { display:flex; align-items:center; gap:18px; height:50px; }
       .spot-controls { margin-left:auto; display:flex; align-items:center; gap:10px; }
       .spot-controls svg { width:21px; height:21px; }
       .spot-controls .spot-btn { opacity:0.5; transition:opacity var(--spot-anim), background 150ms ease; will-change:opacity; }
       .spot-controls .spot-btn:hover { opacity:1; }
-      .spot-counter {
-        font-size:15px;
-        font-weight:600;
-        letter-spacing:0.08em;
-        color:var(--spot-ui-fg);
-        opacity:0.5;
-        /* Reserve enough width for "XXX / XXX" without shifting layout.
-           ch unit measures width of "0" in current font; choose a safe value. */
-        min-width: 10ch;
-        max-width: 12ch;
-        height: 50px;
-        padding: 15px;
-        box-sizing: border-box;
-        display: flex;
-        align-items: flex-end;
-        justify-content: center;
-        white-space: nowrap;
-        /* Request monospaced digits so changing numbers don't change glyph widths */
-        font-variant-numeric: tabular-nums;
-        -webkit-font-feature-settings: "tnum" 1;
-        font-feature-settings: "tnum" 1;
-      }
-      .spot-btn {
-        width:50px;
-        height:50px;
-        border-radius:6px;
-        border:none;
-        background:transparent;
-        color:var(--spot-ui-fg);
-        display:flex;
-        align-items:center;
-        justify-content:center;
-        font-size:16px;
-        font-weight:600;
-        cursor:pointer;
-        transition:background 150ms ease;
-        /* Ensure zoom percentage doesn't shift when numbers change */
-        font-variant-numeric: tabular-nums;
-        -webkit-font-feature-settings: "tnum" 1;
-        font-feature-settings: "tnum" 1;
-      }
+      .spot-counter { font-size:15px; font-weight:600; letter-spacing:0.08em; color:var(--spot-ui-fg); opacity:0.5; min-width:10ch; max-width:12ch; height:50px; padding:15px; box-sizing:border-box; display:flex; align-items:flex-end; justify-content:center; white-space:nowrap; font-variant-numeric:tabular-nums; -webkit-font-feature-settings:"tnum" 1; font-feature-settings:"tnum" 1; }
+      .spot-btn { width:50px; height:50px; border-radius:6px; border:none; background:transparent; color:var(--spot-ui-fg); display:flex; align-items:center; justify-content:center; font-size:16px; font-weight:600; cursor:pointer; transition:background 150ms ease; font-variant-numeric:tabular-nums; -webkit-font-feature-settings:"tnum" 1; font-feature-settings:"tnum" 1; }
       .spot-btn:active { transform:none; }
       #spot-caption { padding:14px 18px; font-size:21px; line-height:1.45; color:var(--spot-muted); }
       #spot-caption.spot-caption-empty { opacity:0; pointer-events:none; }
       #spot-overlay.spot-nav-hidden .spot-nav { opacity:0; pointer-events:none; transform:translateY(-50%) translateX(var(--nav-offset)); }
       #spot-ui .spot-topbar, #spot-ui .spot-caption { transition:opacity var(--spot-anim), transform var(--spot-anim); will-change:opacity, transform; }
-      #spot-ui.spot-ui-hidden .spot-topbar { opacity:0; transform:translateY(-18px); pointer-events:none; }
-      #spot-ui.spot-ui-hidden .spot-caption { opacity:0; transform:translateY(18px); pointer-events:none; }
+      #spot-ui.spot-ui-hidden .spot-topbar { opacity:0; transform:translateY(var(--spot-topbar-hide-y)); pointer-events:none; }
+      #spot-ui.spot-ui-hidden .spot-caption { opacity:0; transform:translateY(var(--spot-caption-hide-y)); pointer-events:none; }
       #spot-ui.spot-ui-visible .spot-topbar, #spot-ui.spot-ui-visible .spot-caption { opacity:1; transform:translateY(0); }
       @media (max-width:600px) {
-        #spot-ui { flex-direction: column-reverse;}
+        :root {
+          --spot-topbar-hide-y: 18px;
+          --spot-caption-hide-y: -18px;
+        }
+        #spot-ui { flex-direction: column-reverse; }
         #spot-fullscreen { display:none; }
-        .spot-topbar { gap:10px; height:75px; padding: 0 24px;}
-        .spot-controls svg { width: 25px; height: 25px; }
-        #spot-caption {font-size:16px;}
+        .spot-topbar { gap:10px; height:auto; min-height:75px; padding:0 24px env(safe-area-inset-bottom, 0px); }
+        .spot-controls svg { width:25px; height:25px; }
+        #spot-caption { font-size:16px; padding-top:calc(14px + env(safe-area-inset-top, 0px)); }
         .spot-nav { display:none; }
         .spot-nav[data-dir="-1"] { left:10px; --nav-offset: -20px; }
         .spot-nav[data-dir="1"] { right:10px; --nav-offset: 20px; }
       }
       @media (prefers-reduced-motion: reduce) {
         :root { --spot-anim: 0s; }
-        #spot-transform { transition: none; }
       }
-
-      /* Calibration */
       .spot-calibration { position:fixed; inset:0; z-index:2147483660; background:rgba(0,0,0,0.85); display:flex; align-items:center; justify-content:center; opacity:0; pointer-events:none; transition:opacity 0.3s ease; }
       .spot-calibration.visible { opacity:1; pointer-events:auto; }
       .spot-calibration-content { background:var(--spot-ui-bg); color:var(--spot-ui-fg); padding:40px; border-radius:12px; text-align:center; max-width:400px; box-shadow:var(--spot-shadow); backdrop-filter:blur(10px); }
       .spot-calibration h3 { margin:0 0 15px; font-size:20px; }
-      .spot-calibration p { margin:0; opacity:0.8;}
-
-      /* Trackpad Animation Styles */
-      .trackpad-container { transform: scale(0.6); margin: 0 auto; width: 400px; }
-      .trackpad { width: 400px; height: 250px; background: #ffffff; border-radius: 20px; border: 2px solid #ccc; position: relative; overflow: hidden; box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1); margin: 0 auto; }
-      .finger { width: 32px; height: 32px; background: #007AFF; box-shadow: 0 2px 10px rgba(0, 122, 255, 0.4); border-radius: 50%; position: absolute; }
-
-      .spot-progress-bar { width: 100%; height: 9px; background: rgba(128,128,128,0.2); border-radius: 6px; overflow: hidden; }
-      .spot-progress-value { width: 0%; height: 100%; background: #007AFF; transition: width 0.1s linear; }
-
-      /* Calibration skip button */
-      #spot-calibration-skip { position: absolute; top: 15px; right: 20px; opacity: 0.25; transition: opacity 150ms ease; z-index: 10; cursor: pointer; background: transparent; border: none; padding: 0; margin: 0; color: var(--spot-ui-fg); font-weight: 600; font-size: 14px; }
-      #spot-calibration-skip:hover { opacity: 1; }
-      /* Provide a visible focus ring for keyboard users (WCAG 2.4.7) */
-      #spot-calibration-skip:focus { outline: none; }
-      #spot-calibration-skip:focus-visible { outline: 2px solid var(--spot-ui-fg); outline-offset: 2px; border-radius: 3px; }
-      #spot-calibration-skip:active { transform: scale(0.98); }
-
-      /* Animations */
-      .finger.swipe-down { left: 50%; transform: translateX(-50%); animation: swipeDown 2s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
-      @keyframes swipeDown { 0% { top: 40px; opacity: 0; transform: translateX(-50%) scale(0.8); } 10% { opacity: 1; transform: translateX(-50%) scale(1); } 60% { top: 180px; opacity: 1; transform: translateX(-50%) scale(1); box-shadow: 0 2px 10px rgba(0, 122, 255, 0.4); } 75% { top: 180px; opacity: 0; transform: translateX(-50%) scale(1.5); box-shadow: 0 0 0 20px rgba(0, 122, 255, 0); } 100% { top: 180px; opacity: 0; } }`;
+      .spot-calibration p { margin:0; opacity:0.8; }
+      .trackpad-container { transform:scale(0.6); margin:0 auto; width:400px; }
+      .trackpad { width:400px; height:250px; background:#fff; border-radius:20px; border:2px solid #ccc; position:relative; overflow:hidden; box-shadow:0 10px 15px -3px rgba(0,0,0,0.1); margin:0 auto; }
+      .finger { width:32px; height:32px; background:#007AFF; box-shadow:0 2px 10px rgba(0,122,255,0.4); border-radius:50%; position:absolute; }
+      .spot-progress-bar { width:100%; height:9px; background:rgba(128,128,128,0.2); border-radius:6px; overflow:hidden; }
+      .spot-progress-value { width:0%; height:100%; background:#007AFF; transition:width 0.1s linear; }
+      #spot-calibration-skip { position:absolute; top:15px; right:20px; opacity:0.25; transition:opacity 150ms ease; z-index:10; cursor:pointer; background:transparent; border:none; padding:0; margin:0; color:var(--spot-ui-fg); font-weight:600; font-size:14px; }
+      #spot-calibration-skip:hover { opacity:1; }
+      #spot-calibration-skip:focus { outline:none; }
+      #spot-calibration-skip:focus-visible { outline:2px solid var(--spot-ui-fg); outline-offset:2px; border-radius:3px; }
+      #spot-calibration-skip:active { transform:scale(0.98); }
+      .finger.swipe-down { left:50%; transform:translateX(-50%); animation:swipeDown 2s cubic-bezier(0.4,0,0.2,1) infinite; }
+      @keyframes swipeDown { 0% { top:40px; opacity:0; transform:translateX(-50%) scale(0.8); } 10% { opacity:1; transform:translateX(-50%) scale(1); } 60% { top:180px; opacity:1; transform:translateX(-50%) scale(1); box-shadow:0 2px 10px rgba(0,122,255,0.4); } 75% { top:180px; opacity:0; transform:translateX(-50%) scale(1.5); box-shadow:0 0 0 20px rgba(0,122,255,0); } 100% { top:180px; opacity:0; } }`;
     }
 
-    #handleKeydown(e) {
-      if (!this.state.open) {
-        return;
+    destroy() {
+      this.#cancelActiveMotion();
+      this.#resetInteractionPointers();
+      this.#resetWheelGesture();
+      if (this.#inertiaCleanup) {
+        this.#inertiaCleanup();
+      }
+      this.#exitFullscreen();
+      this.#resetCalibrationState();
+      this.#setPhase(PHASE.CLOSED);
+      document.documentElement.style.overflow = '';
+
+      if (this.#abortController) {
+        this.#abortController.abort();
+      }
+      this.#cleanupManagedListeners();
+      uninitAuto();
+
+      this.#openThumbnailSnapshot = null;
+      if (this.#activeThumbnail) {
+        this.#activeThumbnail.style.visibility = '';
+        this.#activeThumbnail = null;
       }
 
-      if (this.#shouldIgnoreKeydown(e)) {
-        return;
-      }
-
-      this.#handleUserActivity();
-
-      const code = e.code;
-      const key = e.key;
-      const kLower = key.toLowerCase();
-
-      if (code === 'Escape' || key === 'Escape' || key === 'Esc') {
-        this.close();
-        return;
-      }
-
-      if (this.#handleNavigationKey(code, kLower)) {
-        return;
-      }
-      if (this.#handleZoomKey(code, key)) {
-        return;
-      }
-
-      if (['Digit0', 'Numpad0'].includes(code) || ['0', ')'].includes(key)) {
-        this.#resetZoom();
-        return;
-      }
-
-      // Fullscreen
-      if (code === 'KeyF' || kLower === 'f') {
-        this.#toggleFullscreen();
-      }
-    }
-
-    #shouldIgnoreKeydown(e) {
-      if (!e) {
-        return true;
-      }
-      if (this.#isEditableTarget(e.target)) {
-        return true;
-      }
-      return Boolean(e.ctrlKey || e.altKey || e.metaKey);
-    }
-
-    #handleNavigationKey(code, kLower) {
-      if (
-        ['ArrowRight', 'KeyL', 'Right'].includes(code) ||
-        ['arrowright', 'right', 'l'].includes(kLower)
-      ) {
-        this.next();
-        return true;
-      }
-      if (
-        ['ArrowLeft', 'KeyH', 'Left'].includes(code) ||
-        ['arrowleft', 'left', 'h'].includes(kLower)
-      ) {
-        this.prev();
-        return true;
-      }
-      return false;
-    }
-
-    #handleZoomKey(code, key) {
-      if (['Equal', 'NumpadAdd'].includes(code) || ['+', '='].includes(key)) {
-        this.#zoomBy(ZOOM_FACTOR);
-        return true;
-      }
-      if (
-        ['Minus', 'NumpadSubtract'].includes(code) ||
-        ['-', '_'].includes(key)
-      ) {
-        this.#zoomBy(1 / ZOOM_FACTOR);
-        return true;
-      }
-      return false;
-    }
-
-    #handleTouchEnd(e) {
-      if (!this.state.open || !this.touchStart) {
-        return;
-      }
-      this.#handleUserActivity();
-      const endX =
-        (e.changedTouches &&
-          e.changedTouches[0] &&
-          e.changedTouches[0].clientX) ||
-        0;
-      const endY =
-        (e.changedTouches &&
-          e.changedTouches[0] &&
-          e.changedTouches[0].clientY) ||
-        0;
-      const dx = endX - this.touchStart.x;
-      const dy = endY - this.touchStart.y;
-      const dt = window.performance.now() - this.touchStart.t;
-      this.touchStart = null;
-
-      if (this.#isValidSwipe(dx, dy, dt)) {
-        if (dx < 0) {
-          this.next();
-        } else {
-          this.prev();
+      this.collections.forEach((collection) => {
+        if (collection && collection.container && collection.container.dataset) {
+          delete collection.container.dataset.spotlightCollectionIndex;
         }
-      }
-    }
-
-    /**
-     * Creates and configures the style element with nonce if needed
-     * @param {string} cssContent - The CSS content to inject
-     * @returns {HTMLStyleElement} The configured style element
-     * @private
-     */
-    #createStyledElement(cssContent) {
-      const style = create('style', {
-        id: 'spotlight-styles',
-        type: 'text/css',
       });
 
-      const config =
-        (window.Spotlight && window.Spotlight.config) || DEFAULT_CONFIG;
-      const autoNonceEl = document.querySelector('script[nonce]');
-      const autoNonce = autoNonceEl && autoNonceEl.nonce;
-      const finalNonce = config.cspNonce || autoNonce;
-      if (finalNonce) {
-        style.setAttribute('nonce', finalNonce);
+      this.#trackedElements.forEach((ref) => {
+        const el = ref.deref();
+        if (!el) {
+          return;
+        }
+        if (this.#attachedListeners.has(el)) {
+          el.removeEventListener('click', this.#attachedListeners.get(el));
+        }
+        delete el.dataset.spotlightCollection;
+        delete el.dataset.spotlightIndex;
+        if (el.style.cursor === 'zoom-in') {
+          el.style.cursor = '';
+        }
+      });
+
+      this.#trackedElements.clear();
+      this.#scannedImages = new WeakSet();
+      this.#attachedListeners = new WeakMap();
+      if (this.#observer) {
+        this.#observer.disconnect();
+        this.#observer = null;
       }
-
-      // Use a TextNode for better performance
-      const textNode = document.createTextNode(cssContent);
-      style.appendChild(textNode);
-
-      return style;
-    }
-
-    /**
-     * Handles error during style injection
-     * @param {Error} err - The error that occurred
-     * @private
-     */
-    #handleStyleInjectionError(err) {
-      this._reportError('injectStyles.append', err);
-    }
-
-    #handlePointerMove(e) {
-      if (this.#dragPointerId !== e.pointerId) {
-        return;
+      if (this.#resizeObserver) {
+        this.#resizeObserver.disconnect();
+        this.#resizeObserver = null;
       }
+      this.#canvasRectCache = null;
+      this.#pendingTimers.forEach((id) => clearTimeout(id));
+      this.#pendingTimers.clear();
+      this.#uiHideTimer = null;
+      this.#wheelSwipeTimer = null;
+      this.#weakRefCleanupTimer = null;
 
-      this.#handleUserActivity();
-
-      // If pinching, cancel drag to avoid conflict
-      if (this.#isPinching) {
-        this.#dragPointerId = null;
-        return;
+      if (this.overlay && this.overlay.parentNode) {
+        this.overlay.parentNode.removeChild(this.overlay);
       }
-
-      // Check for swipe down start
-      if (!this.#isVerticalSwipe && this.#dragStart) {
-        this.#checkForVerticalSwipe(e);
+      const styleEl = document.getElementById('spotlight-styles');
+      if (styleEl && styleEl.parentNode) {
+        styleEl.parentNode.removeChild(styleEl);
       }
-
-      if (this.#isVerticalSwipe) {
-        this.#handleVerticalPointerSwipeMove(e);
-        return;
+      this.#pagingPrefetchCache.clear();
+      this.#pagingPrefetchInFlight.clear();
+      this.#lastFocusedBeforeCalibration = null;
+      this.#lastFocused = null;
+      if (__spotlight_instance === this) {
+        __spotlight_instance = null;
       }
-
-      if (this.#handleTouchSwipeCloseMove(e)) {
-        return;
-      }
-
-      const dx = e.clientX - this.#dragLast.x;
-      const dy = e.clientY - this.#dragLast.y;
-      this.#dragLast.x = e.clientX;
-      this.#dragLast.y = e.clientY;
-      this.state.translateX += dx;
-      this.state.translateY += dy;
-      this.#constrainAndSync();
-      this.#startRenderLoop();
-    }
-
-    #isValidSwipe(dx, dy, dt) {
-      const absDx = Math.abs(dx);
-      const absDy = Math.abs(dy);
-      return (
-        absDx > absDy &&
-        absDx > SWIPE_THRESHOLD_PX &&
-        dt < SWIPE_TIMEOUT &&
-        Math.abs(this.state.scale - (this.state.baseScale || 1)) <
-          SWIPE_SCALE_THRESHOLD
-      );
-    }
-
-    #checkForVerticalSwipe(e) {
-      // Only allow swipe-to-close on touch devices
-      if (e.pointerType !== 'touch') {
-        // For mouse/pen, treat as normal pan (fall through)
-        return;
-      }
-
-      const totalDy = e.clientY - this.#dragStart.y;
-      const totalDx = e.clientX - this.#dragStart.x;
-      const isZoomedOut =
-        Math.abs(this.state.scale - (this.state.baseScale || 1)) <
-        PAN_THRESHOLD;
-
-      if (
-        isZoomedOut &&
-        totalDy > 0 &&
-        Math.abs(totalDy) > Math.abs(totalDx) &&
-        totalDy > SWIPE_THRESHOLD_PX
-      ) {
-        this.#isVerticalSwipe = true;
-        this.#swipeIntent = true;
-      }
+      this.liveRegion = null;
+      this.#fadeableNodesCache = null;
+      this.#carousel = createEmptyCarouselState();
+      this.overlay = null;
+      this.nodes = null;
     }
   }
 
   let autoHandler = null;
-  let autoRoots = [];
 
-  const MAX_AUTO_SELECTOR_LENGTH = 200;
-
-  function getAutoRootSelector() {
-    const config =
-      (window.Spotlight && window.Spotlight.config) || DEFAULT_CONFIG;
-    let sel = String(config.autoInitRootSelector || '').trim();
-
-    // Validation: prevent dangerous or overly broad selectors
-    if (!sel || sel.length > MAX_AUTO_SELECTOR_LENGTH || sel === '*') {
-      sel = DEFAULT_CONFIG.autoInitRootSelector;
+  function resolveAutoClickTarget(e) {
+    if (!e || !e.target || typeof e.target.closest !== 'function') {
+      return null;
     }
-    return sel;
+    const target = e.target.closest('img');
+    if (!target) {
+      return null;
+    }
+    const container = closestSelectorSafe(target, getAutoRootSelector());
+    return container ? { target, container } : null;
   }
 
-  function attachAutoHandlers(handler) {
-    const selector = getAutoRootSelector();
-    let roots = [];
-
-    try {
-      roots = $$(selector).filter(Boolean);
-    } catch (err) {
-      if (__spotlight_instance) {
-        __spotlight_instance._reportError('attachAutoHandlers', err);
-      }
-      // Fallback on error
-      try {
-        roots = $$(DEFAULT_CONFIG.autoInitRootSelector).filter(Boolean);
-      } catch (fallbackErr) {
-        if (
-          __spotlight_instance &&
-          typeof __spotlight_instance._reportError === 'function'
-        ) {
-          __spotlight_instance._reportError(
-            'attachAutoHandlers.fallback',
-            fallbackErr,
-          );
-        }
-      }
-    }
-
-    // Fallback keeps behavior when no roots exist at init time.
-    if (!roots.length) {
-      window.addEventListener('click', handler);
-      autoRoots = [window];
-      return;
-    }
-
-    roots.forEach((root) => root.addEventListener('click', handler));
-    autoRoots = roots;
-  }
-
-  function detachAutoHandlers(handler) {
-    if (!autoRoots.length) {
-      window.removeEventListener('click', handler);
-      return;
-    }
-    autoRoots.forEach((root) => {
-      if (root && typeof root.removeEventListener === 'function') {
-        root.removeEventListener('click', handler);
-      }
-    });
-    autoRoots = [];
-  }
-
-  /**
-   * Internal helper to initialize the global click listener for auto-detection.
-   */
   function initAuto() {
     if (autoHandler) {
       return;
     }
 
     autoHandler = (e) => {
-      if (!e || !e.target || typeof e.target.closest !== 'function') {
+      const hit = resolveAutoClickTarget(e);
+      if (!hit) {
         return;
       }
-
-      const target = e.target.closest('img');
-      if (!target) {
-        return;
-      }
-      const container = target.closest('article, .gallery');
-      if (!container) {
-        return;
-      }
-
+      const { target, container } = hit;
       e.preventDefault();
       const inst = initSpotlight();
-
-      // If the image hasn't been scanned (lazy loading), scan its container now.
-      if (!target.dataset.spotlightCollection) {
+      if (
+        !target.dataset.spotlightCollection ||
+        container.dataset.spotlightCollectionIndex === undefined
+      ) {
         inst.scanContainer(container);
       }
-
-      const collIndex = parseInt(target.dataset.spotlightCollection || '0', 10);
-      const itemIndex = parseInt(target.dataset.spotlightIndex || '0', 10);
-      inst.openCollection(collIndex, itemIndex);
+      const collStr = target.dataset.spotlightCollection;
+      if (!collStr) {
+        return;
+      }
+      const collIndex = Number.parseInt(collStr, 10);
+      const itemIndex = Number.parseInt(
+        target.dataset.spotlightIndex || '0',
+        10,
+      );
+      if (Number.isInteger(collIndex) && Number.isInteger(itemIndex)) {
+        inst.openCollection(collIndex, itemIndex);
+      }
     };
 
-    attachAutoHandlers(autoHandler);
+    document.addEventListener('click', autoHandler);
   }
 
-  /**
-   * Internal helper to remove the global click listener.
-   */
   function uninitAuto() {
     if (!autoHandler) {
       return;
     }
-
-    detachAutoHandlers(autoHandler);
+    document.removeEventListener('click', autoHandler);
     autoHandler = null;
   }
 
@@ -4831,42 +5026,23 @@
   initAuto();
   /*__SPOTLIGHT_AUTO_INIT_END__*/
 
-  /**
-   * Public Spotlight API.
-   * Exposes methods to control the image gallery programmatically.
-   */
   window.Spotlight = {
-    /**
-     * Re-attaches the global click listener if it was previously removed.
-     */
     init: () => initAuto(),
-    /**
-     * Removes the global click listener to prevent auto-detection.
-     */
     uninit: () => uninitAuto(),
-    /**
-     * Gets the current Spotlight instance.
-     * @returns {Spotlight|null}
-     */
     get instance() {
       return __spotlight_instance || null;
     },
-    /**
-     * Global configuration object.
-     * @type {Object}
-     */
-    config: Object.freeze({ ...DEFAULT_CONFIG }),
-    /**
-     * Gets whether debug mode is enabled.
-     * @returns {boolean}
-     */
+    get config() {
+      return __spotlight_config;
+    },
+    set config(val) {
+      if (val && typeof val === 'object') {
+        __spotlight_config = { ...DEFAULT_CONFIG, ...val };
+      }
+    },
     get debug() {
       return (__spotlight_instance && __spotlight_instance.debug) || false;
     },
-    /**
-     * Sets debug mode.
-     * @param {boolean} val
-     */
     set debug(val) {
       const v = Boolean(val);
       __spotlight_debug__ = v;
@@ -4874,23 +5050,14 @@
         __spotlight_instance.debug = v;
       }
     },
-    /**
-     * Opens a specific image in a collection.
-     * @param {number} [collectionIndex=0] - The index of the gallery collection.
-     * @param {number} [itemIndex=0] - The index of the image within the collection.
-     */
     open: (collectionIndex = 0, itemIndex = 0) => {
       if (!__spotlight_instance) {
         initSpotlight();
       }
       __spotlight_instance.openCollection(collectionIndex, itemIndex);
     },
-    /**
-     * Re-scans the DOM for image collections. Useful after dynamic content loading.
-     * Safely destroys the old instance to prevent memory leaks before initializing a new one.
-     * @returns {Spotlight} The new Spotlight instance.
-     */
     rescan: () => {
+      const wasAutoActive = Boolean(autoHandler);
       const inst = __spotlight_instance;
       if (inst) {
         try {
@@ -4902,21 +5069,14 @@
         }
       }
       __spotlight_instance = null;
-      return initSpotlight();
+      const nextInst = initSpotlight();
+      if (wasAutoActive) {
+        initAuto();
+      }
+      return nextInst;
     },
-    /**
-     * Returns an array of captured errors (if any).
-     * @returns {Array<{op: string, err: Error, time: number}>}
-     */
-    getCapturedErrors: () => {
-      return (
-        (__spotlight_instance && __spotlight_instance._getCapturedErrors()) ||
-        []
-      );
-    },
-    /**
-     * Clears the captured error log.
-     */
+    getCapturedErrors: () =>
+      (__spotlight_instance && __spotlight_instance._getCapturedErrors()) || [],
     clearCapturedErrors: () => {
       if (__spotlight_instance) {
         __spotlight_instance._clearCapturedErrors();
