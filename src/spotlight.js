@@ -91,7 +91,12 @@
   const PAGING_SPRING_POSITION_EPSILON = 0.5;
   const PAGING_SPRING_VELOCITY_EPSILON = 25;
   const PAGING_PROJECTION_SEC = 0.18;
-  const PAGING_COMMIT_RATIO = 0.5;
+  const PAGING_COMMIT_RATIO = 0.28;
+  const PAGING_COMMIT_PROJECTED_RATIO = 0.38;
+  const PAGING_DOMINANT_RATIO = 0.5;
+  const PAGING_FLICK_MIN_DISTANCE = 24;
+  const PAGING_FLICK_VELOCITY = 0.2;
+  const PAGING_CANCEL_VELOCITY = 0.2;
   const PAGING_VELOCITY_WINDOW_MS = 140;
   const PAGING_VELOCITY_MIN_SAMPLE_MS = 16;
   const PAGING_VELOCITY_MAX_SAMPLES = 8;
@@ -108,13 +113,8 @@
   const MOUSE_WHEEL_NAV_DEBOUNCE = 300;
   const MOUSE_WHEEL_NAV_THRESHOLD = 2;
   const TRACKPAD_SWIPE_THRESHOLD = 40;
-  const WHEEL_GESTURE_IDLE_MS = 180;
-  const WHEEL_CONSUMED_MIN_MS = 280;
-  const WHEEL_CONSUMED_MIN_DECAY_FRAMES = 3;
-  const WHEEL_CONSUMED_MAX_MIN_DELTA = 6;
-  const WHEEL_CONSUMED_ACCEL_MULTIPLIER = 2.5;
-  const WHEEL_CONSUMED_ACCEL_OFFSET = 10;
-  const WHEEL_REVERSE_MIN_MS = 150;
+  const WHEEL_GESTURE_IDLE_MS = 220;
+  const WHEEL_REVERSE_MIN_MS = 250;
   const DELTA_THRESHOLD_MIN = 1;
   const DELTA_DIFF_THRESHOLD = 1;
   const DOM_DELTA_PIXEL = 0;
@@ -433,9 +433,6 @@
     accumX: 0,
     reverseAccumX: 0,
     consumedSign: 0,
-    lastAbsDeltaX: 0,
-    minAbsDeltaX: Infinity,
-    decayFrames: 0,
     consumedAt: 0,
     idleTimer: null,
   });
@@ -447,6 +444,7 @@
     #transitionRafId = null;
     #transitionToken = 0;
     #openAnimState = null;
+    #closeCleanupToken = 0;
     #pagingRafId = null;
     #pagingToken = 0;
     #carousel = createEmptyCarouselState();
@@ -455,8 +453,8 @@
     #uiHideTimer = null;
     #uiHideDelay = UI_HIDE_DELAY;
     #wheelGesture = createEmptyWheelGesture();
-    #wheelSwipeTimer = null;
     #wheelMode = null;
+    #lastCursorPos = { x: 0, y: 0 };
     #lastMouseWheelNav = 0;
     #trackpadSwipeToClose = false;
     #dragPointerId = null;
@@ -848,7 +846,12 @@
       if (now - this.#lastTouchTime < INPUT_DETECTION_DELAY) {
         return this.#wheelSource || 'mouse';
       }
-      if (this.#trackpadSwipeToClose || this.#phase === PHASE.SWIPE_CLOSE) {
+      if (
+        this.#trackpadSwipeToClose ||
+        this.#phase === PHASE.SWIPE_CLOSE ||
+        this.#wheelMode !== null ||
+        this.#wheelGesture.state !== WHEEL_STATE.IDLE
+      ) {
         return 'trackpad';
       }
 
@@ -1580,8 +1583,11 @@
 
       // Wake hidden UI only on genuine mouse movement while idle.
       this.#addManagedListener(overlay, 'pointermove', (e) => {
-        if (e.pointerType === 'mouse' && this.#phase === PHASE.IDLE) {
-          this.#showUi();
+        if (e.pointerType === 'mouse') {
+          this.#lastCursorPos = { x: e.clientX, y: e.clientY };
+          if (this.#phase === PHASE.IDLE) {
+            this.#showUi();
+          }
         }
       });
 
@@ -1789,7 +1795,13 @@
           const delta = scaleVal / this.#gestureLastScale;
           this.#gestureLastScale = scaleVal;
           if (delta !== 1) {
-            this.#zoomAtPoint(delta, e.clientX, e.clientY);
+            const hasCoords =
+              Number.isFinite(e.clientX) &&
+              Number.isFinite(e.clientY) &&
+              (e.clientX !== 0 || e.clientY !== 0);
+            const cx = hasCoords ? e.clientX : this.#lastCursorPos.x;
+            const cy = hasCoords ? e.clientY : this.#lastCursorPos.y;
+            this.#zoomAtPoint(delta, cx, cy);
           }
         },
         { passive: false },
@@ -1953,6 +1965,9 @@
       if (this.#phase === PHASE.CLOSED || this.#phase === PHASE.CLOSING) {
         return;
       }
+      if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+        this.#lastCursorPos = { x: e.clientX, y: e.clientY };
+      }
       const source = this.#determineWheelSource(e);
       const isTrackpad = source === 'trackpad';
 
@@ -1995,13 +2010,21 @@
       e.preventDefault();
       this.#bumpUiHideTimer();
 
+      if (this.#wheelGesture.state === WHEEL_STATE.CONSUMED && !e.ctrlKey) {
+        this.#scheduleWheelGestureIdle();
+        if (e.deltaX !== 0) {
+          this.#handleSwipeWheel(e.deltaX);
+        }
+        return;
+      }
+
       const mode = this.#detectWheelMode(e);
       if (mode === 'swipe') {
         this.#handleSwipeWheel(e.deltaX);
       } else {
         this.#handleWheelZoom(e, true);
+        this.#scheduleWheelGestureIdle();
       }
-      this.#scheduleWheelGestureReset();
     }
 
     #resetWheelGesture() {
@@ -2011,9 +2034,6 @@
       g.accumX = 0;
       g.reverseAccumX = 0;
       g.consumedSign = 0;
-      g.lastAbsDeltaX = 0;
-      g.minAbsDeltaX = Infinity;
-      g.decayFrames = 0;
       g.consumedAt = 0;
     }
 
@@ -2021,48 +2041,28 @@
       const g = this.#wheelGesture;
       g.idleTimer = this.#clearTimer(g.idleTimer);
       g.idleTimer = this.#addTimer(() => {
-        this.#resetWheelGesture();
-        if (this.#phase !== PHASE.SWIPE_CLOSE) {
-          this.#wheelMode = null;
-        }
+        this.#endWheelGesture();
       }, WHEEL_GESTURE_IDLE_MS);
     }
 
-    #markWheelGestureConsumed(sign, absDx, now) {
+    #markWheelGestureConsumed(sign, now) {
       const g = this.#wheelGesture;
       g.state = WHEEL_STATE.CONSUMED;
       g.accumX = 0;
       g.reverseAccumX = 0;
       g.consumedSign = sign;
-      g.lastAbsDeltaX = absDx;
-      g.minAbsDeltaX = absDx;
-      g.decayFrames = 0;
       g.consumedAt = now;
     }
 
-    #triggerSwipeDirection(dx, absDx, now) {
-      const sign = Math.sign(dx);
-      this.#markWheelGestureConsumed(sign, absDx, now);
+    #triggerSwipeDirection(dx, now) {
+      this.#markWheelGestureConsumed(Math.sign(dx), now);
       this.#navigateByDirection(dx > 0 ? 1 : -1);
-    }
-
-    #isNewPhysicalWheelImpulse(g, absDx, elapsed) {
-      return (
-        elapsed >= WHEEL_CONSUMED_MIN_MS &&
-        g.decayFrames >= WHEEL_CONSUMED_MIN_DECAY_FRAMES &&
-        g.minAbsDeltaX <= WHEEL_CONSUMED_MAX_MIN_DELTA &&
-        absDx >
-          g.minAbsDeltaX * WHEEL_CONSUMED_ACCEL_MULTIPLIER +
-            WHEEL_CONSUMED_ACCEL_OFFSET
-      );
     }
 
     #handleConsumedSwipeWheel(dx, now) {
       const g = this.#wheelGesture;
-      const absDx = Math.abs(dx);
       const sign = Math.sign(dx);
       const elapsed = now - g.consumedAt;
-
       if (
         sign !== 0 &&
         sign === -g.consumedSign &&
@@ -2070,28 +2070,11 @@
       ) {
         g.reverseAccumX += dx;
         if (Math.abs(g.reverseAccumX) >= TRACKPAD_SWIPE_THRESHOLD) {
-          this.#triggerSwipeDirection(dx, absDx, now);
+          this.#triggerSwipeDirection(dx, now);
         }
         return;
       }
-
       g.reverseAccumX = 0;
-      if (absDx < g.lastAbsDeltaX) {
-        g.decayFrames += 1;
-      }
-      g.minAbsDeltaX = Math.min(g.minAbsDeltaX, absDx);
-
-      if (!this.#isNewPhysicalWheelImpulse(g, absDx, elapsed)) {
-        g.lastAbsDeltaX = absDx;
-        return;
-      }
-
-      g.state = WHEEL_STATE.TRACKING;
-      g.accumX = dx;
-      g.lastAbsDeltaX = absDx;
-      if (Math.abs(g.accumX) >= TRACKPAD_SWIPE_THRESHOLD) {
-        this.#triggerSwipeDirection(dx, absDx, now);
-      }
     }
 
     #handleSwipeWheel(deltaX) {
@@ -2115,7 +2098,7 @@
       g.accumX += dx;
       if (Math.abs(g.accumX) >= TRACKPAD_SWIPE_THRESHOLD) {
         const navDir = g.accumX > 0 ? 1 : -1;
-        this.#markWheelGestureConsumed(Math.sign(dx), Math.abs(dx), now);
+        this.#markWheelGestureConsumed(Math.sign(dx), now);
         this.#navigateByDirection(navDir);
       }
     }
@@ -2136,11 +2119,11 @@
     }
 
     #detectWheelMode(event) {
-      if (this.#wheelMode) {
-        return this.#wheelMode;
-      }
       if (event.ctrlKey) {
         this.#wheelMode = 'zoom';
+        return this.#wheelMode;
+      }
+      if (this.#wheelMode) {
         return this.#wheelMode;
       }
       if (this.#wheelGesture.state === WHEEL_STATE.CONSUMED) {
@@ -2213,30 +2196,20 @@
       }
     }
 
-    #scheduleWheelGestureReset() {
-      this.#wheelSwipeTimer = this.#clearTimer(this.#wheelSwipeTimer);
-      this.#wheelSwipeTimer = this.#addTimer(
-        () => this.#endWheelGesture(),
-        WHEEL_GESTURE_IDLE_MS,
-      );
-    }
-
     #endWheelGesture() {
-      this.#wheelSwipeTimer = this.#clearTimer(this.#wheelSwipeTimer);
+      this.#resetWheelGesture();
       if (this.#phase === PHASE.SWIPE_CLOSE) {
         if (this.state.translateY > SWIPE_DOWN_THRESHOLD) {
           this.close();
-        } else {
-          this.state.translateX = 0;
-          this.state.translateY = 0;
-          this.#trackpadSwipeToClose = false;
-          this.#setPhase(PHASE.IDLE);
-          this.#startRenderLoop();
+          return;
         }
+        this.state.translateX = 0;
+        this.state.translateY = 0;
+        this.#trackpadSwipeToClose = false;
+        this.#setPhase(PHASE.IDLE);
+        this.#startRenderLoop();
       }
-      if (this.#wheelGesture.state !== WHEEL_STATE.CONSUMED) {
-        this.#wheelMode = null;
-      }
+      this.#wheelMode = null;
     }
 
     #showUi() {
@@ -2495,6 +2468,11 @@
       if (this.nodes && this.nodes.pagerTrack) {
         this.nodes.pagerTrack.style.transform = 'translate3d(0px, 0px, 0)';
       }
+      this.#carousel.slots.forEach((slot) => {
+        if (slot && slot.frame) {
+          slot.frame.style.clipPath = '';
+        }
+      });
       if (this.nodes && this.nodes.transform) {
         this.nodes.transform.style.visibility = '';
       }
@@ -2503,11 +2481,12 @@
     #positionCarouselSlots(canvasRect) {
       const c = this.#carousel;
       c.frameWidth = Math.max(1, canvasRect.width || window.innerWidth || 1);
-      c.step = c.frameWidth + PAGING_SPACER_WIDTH;
+      c.step = c.frameWidth;
       const offsets = [-c.step, 0, c.step];
       c.slots.forEach((slot, i) => {
         slot.frame.style.width = `${c.frameWidth}px`;
         slot.frame.style.left = `${offsets[i]}px`;
+        slot.frame.style.clipPath = '';
       });
     }
 
@@ -2592,9 +2571,49 @@
       return true;
     }
 
+    #applyCarouselDividerClip() {
+      const c = this.#carousel;
+      if (!c.slots.length || c.frameWidth <= 0) {
+        return;
+      }
+      const collection = this.collections[this.state.collectionIndex];
+      const maxIndex = collection ? collection.items.length - 1 : 0;
+      const prevFrame = c.slots[SLOT_PREV].frame;
+      const curFrame = c.slots[SLOT_CURRENT].frame;
+      const nextFrame = c.slots[SLOT_NEXT].frame;
+
+      // Telegram-style overlapping bar: divider sweeps across both adjacent edges.
+      if (c.trackX < 0 && c.anchorIndex < maxIndex) {
+        const p = clamp(-c.trackX / c.frameWidth, 0, 1);
+        const curRight = (p * PAGING_SPACER_WIDTH).toFixed(FLOAT_PRECISION);
+        const nextLeft = ((1 - p) * PAGING_SPACER_WIDTH).toFixed(
+          FLOAT_PRECISION,
+        );
+        prevFrame.style.clipPath = '';
+        curFrame.style.clipPath = `inset(0px ${curRight}px 0px 0px)`;
+        nextFrame.style.clipPath = `inset(0px 0px 0px ${nextLeft}px)`;
+        return;
+      }
+      if (c.trackX > 0 && c.anchorIndex > 0) {
+        const q = clamp(c.trackX / c.frameWidth, 0, 1);
+        const prevRight = ((1 - q) * PAGING_SPACER_WIDTH).toFixed(
+          FLOAT_PRECISION,
+        );
+        const curLeft = (q * PAGING_SPACER_WIDTH).toFixed(FLOAT_PRECISION);
+        prevFrame.style.clipPath = `inset(0px ${prevRight}px 0px 0px)`;
+        curFrame.style.clipPath = `inset(0px 0px 0px ${curLeft}px)`;
+        nextFrame.style.clipPath = '';
+        return;
+      }
+      prevFrame.style.clipPath = '';
+      curFrame.style.clipPath = '';
+      nextFrame.style.clipPath = '';
+    }
+
     #applyCarouselTrackTransform() {
       if (this.nodes && this.nodes.pagerTrack) {
         this.nodes.pagerTrack.style.transform = `translate3d(${this.#carousel.trackX}px, 0px, 0)`;
+        this.#applyCarouselDividerClip();
       }
     }
 
@@ -2661,7 +2680,7 @@
       const c = this.#carousel;
       const collection = this.collections[this.state.collectionIndex];
       const maxIndex = collection ? collection.items.length - 1 : 0;
-      const half = c.step * PAGING_COMMIT_RATIO;
+      const half = c.step * PAGING_DOMINANT_RATIO;
       if (c.trackX <= -half && c.anchorIndex < maxIndex) {
         return { slotIndex: SLOT_NEXT, offsetPx: c.step, itemIndex: c.anchorIndex + 1 };
       }
@@ -2933,9 +2952,9 @@
       }
     }
 
-    #estimateTouchVelocity(state, currentX, timestamp) {
-      this.#recordTouchVelocity(state, currentX, timestamp);
-      const samples = state.velocitySamples;
+    #estimateTouchVelocity(state, now) {
+      const cutoff = now - PAGING_VELOCITY_WINDOW_MS;
+      const samples = state.velocitySamples.filter((s) => s.time >= cutoff);
       if (samples.length < PAGING_VELOCITY_MIN_SAMPLES) {
         return 0;
       }
@@ -3023,7 +3042,7 @@
       const touch = e.touches[0];
       const now = window.performance.now();
 
-      if (this.#phase === PHASE.PAGING_SETTLE || this.#carousel.active) {
+      if (this.#phase === PHASE.PAGING_SETTLE) {
         this.#stopPagingSpring();
         this.#setPhase(PHASE.PAGING_DRAG);
         this.#touchState = {
@@ -3041,6 +3060,10 @@
           velocitySamples: [{ x: this.#carousel.trackX, time: now }],
         };
         return;
+      }
+
+      if (this.#phase === PHASE.IDLE && this.#carousel.active) {
+        this.#abortCarouselToAnchor();
       }
 
       this.#touchState = {
@@ -3072,6 +3095,11 @@
 
       const absDx = Math.abs(dx);
       const absDy = Math.abs(dy);
+      if (dy > 0 && absDy > absDx) {
+        state.mode = 'swipe-close';
+        this.#setPhase(PHASE.SWIPE_CLOSE);
+        return true;
+      }
       if (absDx >= absDy * TOUCH_PAGING_HORIZONTAL_INTENT_RATIO) {
         if (!this.#ensureCarouselOpen(this.state.itemIndex)) {
           state.mode = 'ignored';
@@ -3079,15 +3107,8 @@
         }
         state.mode = 'paging';
         state.startTrackX = this.#carousel.trackX;
-        state.velocitySamples = [
-          { x: this.#carousel.trackX, time: window.performance.now() },
-        ];
+        state.velocitySamples = [];
         this.#setPhase(PHASE.PAGING_DRAG);
-        return true;
-      }
-      if (dy > 0 && absDy > absDx) {
-        state.mode = 'swipe-close';
-        this.#setPhase(PHASE.SWIPE_CLOSE);
         return true;
       }
       state.mode = 'ignored';
@@ -3216,21 +3237,55 @@
       state.lastTime = now;
     }
 
+    #isFlickCommit(absX, dir, velocityPxPerMs) {
+      const sameDir =
+        (dir > 0 && velocityPxPerMs < 0) || (dir < 0 && velocityPxPerMs > 0);
+      return (
+        absX >= PAGING_FLICK_MIN_DISTANCE &&
+        sameDir &&
+        Math.abs(velocityPxPerMs) >= PAGING_FLICK_VELOCITY
+      );
+    }
+
+    #shouldCommitDragDirection(trackX, velocityPxPerMs) {
+      const step = Math.max(1, this.#carousel.step);
+      const absX = Math.abs(trackX);
+      if (absX <= 0) {
+        return 0;
+      }
+      const dir = trackX < 0 ? 1 : -1;
+      const opposing =
+        (dir > 0 && velocityPxPerMs > PAGING_CANCEL_VELOCITY) ||
+        (dir < 0 && velocityPxPerMs < -PAGING_CANCEL_VELOCITY);
+      if (opposing) {
+        return 0;
+      }
+      const projected = Math.abs(
+        trackX + velocityPxPerMs * MS_PER_SECOND * PAGING_PROJECTION_SEC,
+      );
+      const commit =
+        projected >= step * PAGING_COMMIT_PROJECTED_RATIO ||
+        absX >= step * PAGING_COMMIT_RATIO ||
+        this.#isFlickCommit(absX, dir, velocityPxPerMs);
+      return commit ? dir : 0;
+    }
+
     #finishCarouselDrag(state, now) {
       const c = this.#carousel;
       const collection = this.collections[this.state.collectionIndex];
       const maxIndex = collection ? collection.items.length - 1 : 0;
-      const velocityPxPerMs = this.#estimateTouchVelocity(state, c.trackX, now);
+      const velocityPxPerMs = this.#estimateTouchVelocity(state, now);
       c.velocityX = velocityPxPerMs * MS_PER_SECOND;
 
-      const projectedX = c.trackX + c.velocityX * PAGING_PROJECTION_SEC;
-      const half = c.step * PAGING_COMMIT_RATIO;
-      let offset = 0;
-      if (projectedX <= -half && c.anchorIndex < maxIndex) {
-        offset = 1;
-      } else if (projectedX >= half && c.anchorIndex > 0) {
-        offset = -1;
-      }
+      const rawOffset = this.#shouldCommitDragDirection(
+        c.trackX,
+        velocityPxPerMs,
+      );
+      const offset =
+        (rawOffset > 0 && c.anchorIndex < maxIndex) ||
+        (rawOffset < 0 && c.anchorIndex > 0)
+          ? rawOffset
+          : 0;
       c.targetOffsetSlots = offset;
       const targetIndex = clamp(c.anchorIndex + offset, 0, maxIndex);
       this.#syncUiForIndex(targetIndex);
@@ -3694,10 +3749,6 @@
             radiusPx: 0,
           };
 
-      if (snapshot && snapshot.element && snapshot.element.style) {
-        snapshot.element.style.visibility = 'hidden';
-      }
-
       const zeroClip = startGeom.clip
         ? { top: 0, right: 0, bottom: 0, left: 0 }
         : null;
@@ -3754,6 +3805,9 @@
       }
 
       applyProgress(0);
+      if (snapshot && snapshot.element && snapshot.element.style) {
+        snapshot.element.style.visibility = 'hidden';
+      }
       const tick = (now) => {
         if (token !== this.#transitionToken || this.#phase !== PHASE.OPENING) {
           return;
@@ -3963,6 +4017,7 @@
       }
 
       this.#cancelActiveMotion();
+      this.#closeCleanupToken += 1;
       this.#resetInteractionPointers();
       this.#resetWheelGesture();
       this.#hidePagerLayerNow();
@@ -4024,9 +4079,9 @@
       const startState = this.#captureCloseStartState();
 
       this.#cancelActiveMotion();
+      this.#closeCleanupToken += 1;
       this.#resetInteractionPointers();
       this.#resetWheelGesture();
-      this.#wheelSwipeTimer = this.#clearTimer(this.#wheelSwipeTimer);
       this.#uiHideTimer = this.#clearTimer(this.#uiHideTimer);
       this.#wheelMode = null;
 
@@ -4049,18 +4104,27 @@
     }
 
     #finishClose(overlay, lastFocused) {
+      const closeToken = ++this.#closeCleanupToken;
       this.#setPhase(PHASE.CLOSED);
       this.#tryUnlockDocumentOverflow();
 
-      if (overlay) {
-        overlay.classList.remove(CLASS_OPEN);
-        overlay.setAttribute('aria-hidden', 'true');
-        overlay.style.display = 'none';
+      // Reveal static thumbnail before hiding overlay so no blank frame appears.
+      if (this.#activeThumbnail) {
+        this.#activeThumbnail.style.visibility = '';
+        this.#activeThumbnail = null;
       }
 
       requestAnimationFrame(() => {
-        if (this.#phase !== PHASE.CLOSED) {
+        if (
+          closeToken !== this.#closeCleanupToken ||
+          this.#phase !== PHASE.CLOSED
+        ) {
           return;
+        }
+        if (overlay) {
+          overlay.classList.remove(CLASS_OPEN);
+          overlay.setAttribute('aria-hidden', 'true');
+          overlay.style.display = 'none';
         }
         if (this.nodes && this.nodes.transform) {
           this.nodes.transform.style.transition = '';
@@ -4082,10 +4146,6 @@
         }
         this.#resetNodeOpacities();
         this.#openThumbnailSnapshot = null;
-        if (this.#activeThumbnail) {
-          this.#activeThumbnail.style.visibility = '';
-          this.#activeThumbnail = null;
-        }
       });
 
       if (lastFocused && typeof lastFocused.focus === 'function') {
@@ -4480,11 +4540,11 @@
         Number.isFinite(clientY);
       const baseW = this.state.fittedWidth;
       const baseH = this.state.fittedHeight;
-      const rScale = this.renderState.scale;
+      const sScale = this.state.scale;
       const sizeValid =
         this.#isPositiveFinite(baseW) &&
         this.#isPositiveFinite(baseH) &&
-        this.#isPositiveFinite(rScale);
+        this.#isPositiveFinite(sScale);
       if (!inputsValid || !sizeValid) {
         return null;
       }
@@ -4495,7 +4555,7 @@
       ) {
         return null;
       }
-      return { baseW, baseH, rScale, canvasRect };
+      return { baseW, baseH, sScale, canvasRect };
     }
 
     #zoomAtPoint(factor, clientX, clientY) {
@@ -4503,27 +4563,19 @@
       if (!metrics) {
         return;
       }
-      const { baseW, baseH, rScale, canvasRect } = metrics;
-      const rTx = Number.isFinite(this.renderState.translateX)
-        ? this.renderState.translateX
-        : 0;
-      const rTy = Number.isFinite(this.renderState.translateY)
-        ? this.renderState.translateY
-        : 0;
+      const { canvasRect } = metrics;
       const centerX = canvasRect.left + canvasRect.width * CENTER_OFFSET;
       const centerY = canvasRect.top + canvasRect.height * CENTER_OFFSET;
-      const rectW = baseW * rScale;
-      const rectH = baseH * rScale;
-      const relX = (clientX - (centerX + rTx - rectW * CENTER_OFFSET)) / rectW;
-      const relY = (clientY - (centerY + rTy - rectH * CENTER_OFFSET)) / rectH;
-
+      const prevScale = this.state.scale;
       const minScale =
         this.#phase === PHASE.PINCHING ? MIN_PINCH_SCALE : MIN_SCALE;
-      const newScale = clamp(this.state.scale * factor, minScale, MAX_SCALE);
-      const targetTx =
-        clientX - centerX - baseW * newScale * (relX - CENTER_OFFSET);
-      const targetTy =
-        clientY - centerY - baseH * newScale * (relY - CENTER_OFFSET);
+      const newScale = clamp(prevScale * factor, minScale, MAX_SCALE);
+      const ratio = newScale / prevScale;
+      const ax = clientX - centerX;
+      const ay = clientY - centerY;
+      // Anchor zoom against state (not lagging renderState) to prevent drift.
+      const targetTx = ax - (ax - this.state.translateX) * ratio;
+      const targetTy = ay - (ay - this.state.translateY) * ratio;
       if (
         !Number.isFinite(newScale) ||
         !Number.isFinite(targetTx) ||
@@ -4536,6 +4588,14 @@
       this.state.translateX = targetTx;
       this.state.translateY = targetTy;
       this.#constrainAndSync();
+
+      if (this.#phase === PHASE.PINCHING) {
+        this.renderState.scale = this.state.scale;
+        this.renderState.translateX = this.state.translateX;
+        this.renderState.translateY = this.state.translateY;
+        this.#applyTransform({ immediate: true });
+        return;
+      }
       this.#startRenderLoop();
     }
 
@@ -4872,6 +4932,7 @@
 
     destroy() {
       this.#cancelActiveMotion();
+      this.#closeCleanupToken += 1;
       this.#resetInteractionPointers();
       this.#resetWheelGesture();
       if (this.#inertiaCleanup) {
@@ -4930,7 +4991,6 @@
       this.#pendingTimers.forEach((id) => clearTimeout(id));
       this.#pendingTimers.clear();
       this.#uiHideTimer = null;
-      this.#wheelSwipeTimer = null;
       this.#weakRefCleanupTimer = null;
 
       if (this.overlay && this.overlay.parentNode) {
