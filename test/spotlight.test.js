@@ -1333,4 +1333,71 @@ describe('Spotlight JS', () => {
     assert.equal(S.instance.state.translateX, 0);
     assert.equal(S.instance.state.translateY, 0);
   });
+
+  it('tracks zoomed swipe-close from starting offset and snaps edge paging flush', () => {
+    const env = createMockEnv({ width: 1000, height: 800, mac: true });
+    env.addGallery();
+    const { S, nodes, canvas } = openViewer(env, SRC_CODE, 0, 1000, 800);
+
+    // Zoom to 2x and pan far down (translateY = 200 > close trigger 150).
+    for (let i = 0; i < 7; i++) {
+      canvas.dispatchEvent(
+        env.makeEvent('wheel', {
+          deltaX: 0,
+          deltaY: -10,
+          deltaMode: 0,
+          ctrlKey: true,
+          clientX: 500,
+          clientY: 200,
+        }),
+      );
+    }
+    S.instance.state.translateY = 200;
+    S.instance.renderState.translateY = 200;
+    S.instance.state.translateX = -150;
+    S.instance.renderState.translateX = -150;
+
+    // Small downward trackpad swipe must NOT instantly close or fade bg to 0.
+    canvas.dispatchEvent(
+      env.makeEvent('wheel', {
+        deltaX: 0,
+        deltaY: 12,
+        deltaMode: 0,
+        ctrlKey: false,
+        clientX: 500,
+        clientY: 400,
+      }),
+    );
+    assert.equal(S.instance.state.open, true);
+    assert.ok(Number(nodes.bg.style.opacity) > 0.8);
+
+    // Cancelling swipe-close restores original zoomed offsets instead of snapping to (0, 0).
+    env.win._advance(250);
+    assert.equal(S.instance.state.translateX, -150);
+    assert.equal(S.instance.state.translateY, 200);
+
+    // Edge-adjacent offset (within 2px epsilon) snaps flush when paging starts.
+    const phoneEnv = createMockEnv({ width: 390, height: 844, mac: false });
+    phoneEnv.addGallery();
+    const phone = openViewer(phoneEnv, SRC_CODE, 0, 390, 844);
+    phone.S.instance.state.scale = 2;
+    phone.S.instance.state.translateX = -193.5;
+    phone.S.instance.renderState.scale = 2;
+    phone.S.instance.renderState.translateX = -193.5;
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchstart', {
+        touches: [{ identifier: 1, clientX: 300, clientY: 422 }],
+      }),
+    );
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchmove', {
+        touches: [{ identifier: 1, clientX: 250, clientY: 422 }],
+      }),
+    );
+    assert.equal(phone.S.instance.state.translateX, -195);
+    assert.equal(
+      phone.nodes.pagerTrack.children[1].children[0].style.transform,
+      'translate3d(-195px, 0px, 0) scale(2)',
+    );
+  });
 });

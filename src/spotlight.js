@@ -525,6 +525,8 @@
     #lastCursorPos = null;
     #lastMouseWheelNav = 0;
     #trackpadSwipeToClose = false;
+    #swipeCloseStartX = 0;
+    #swipeCloseStartY = 0;
     #dragPointerId = null;
     #dragLast = { x: 0, y: 0, time: 0 };
     #dragStart = null;
@@ -679,6 +681,8 @@
       this.#dragStart = null;
       this.#dragVelocity = { y: 0 };
       this.#trackpadSwipeToClose = false;
+      this.#swipeCloseStartX = 0;
+      this.#swipeCloseStartY = 0;
     }
 
     #getConfig() {
@@ -2380,6 +2384,8 @@
           return;
         }
         this.#trackpadSwipeToClose = true;
+        this.#swipeCloseStartX = this.state.translateX;
+        this.#swipeCloseStartY = this.state.translateY;
         this.#setPhase(PHASE.SWIPE_CLOSE);
       }
 
@@ -2390,7 +2396,7 @@
       this.#syncRenderStateImmediate();
 
       if (
-        this.state.translateY >
+        this.state.translateY - this.#swipeCloseStartY >
         SWIPE_DOWN_THRESHOLD * SWIPE_CLOSE_TRIGGER_MULTIPLIER
       ) {
         this.close();
@@ -2400,13 +2406,18 @@
     #endWheelGesture() {
       this.#resetWheelGesture();
       if (this.#phase === PHASE.SWIPE_CLOSE) {
-        if (this.state.translateY > SWIPE_DOWN_THRESHOLD) {
+        if (
+          this.state.translateY - this.#swipeCloseStartY >
+          SWIPE_DOWN_THRESHOLD
+        ) {
           this.close();
           return;
         }
-        this.state.translateX = 0;
-        this.state.translateY = 0;
+        this.state.translateX = this.#swipeCloseStartX;
+        this.state.translateY = this.#swipeCloseStartY;
         this.#trackpadSwipeToClose = false;
+        this.#swipeCloseStartX = 0;
+        this.#swipeCloseStartY = 0;
         this.#setPhase(PHASE.IDLE);
         this.#startRenderLoop();
       }
@@ -2988,7 +2999,11 @@
       if (safeSrc) {
         const img = this.nodes.imgNode;
         const applySyncFit = () => {
-          if (this.#phase !== PHASE.CLOSED && this.nodes) {
+          if (
+            this.#phase !== PHASE.CLOSED &&
+            this.#phase !== PHASE.CLOSING &&
+            this.nodes
+          ) {
             this.#fitImageToViewport();
             this.#applyTransform({ immediate: true });
           }
@@ -3395,6 +3410,28 @@
       );
     }
 
+    #snapOutgoingZoomToEdge(toNext) {
+      const canvasRect = this.#getCanvasRect();
+      const limitX = Math.max(
+        0,
+        (this.state.fittedWidth * this.state.scale - canvasRect.width) *
+          CENTER_OFFSET,
+      );
+      const edgeX = toNext ? -limitX : limitX;
+      // Snap edge-adjacent offset flush so no 1px divider sliver shows.
+      const nextTx =
+        Math.abs(this.state.translateX - edgeX) <= ZOOM_EDGE_EPSILON
+          ? edgeX
+          : this.state.translateX;
+      this.state.translateX = nextTx;
+      this.renderState.translateX = nextTx;
+      return {
+        scale: this.state.scale,
+        translateX: nextTx,
+        translateY: this.state.translateY,
+      };
+    }
+
     #tryStartEdgePaging(state, dx, dy) {
       const absDx = Math.abs(dx);
       const absDy = Math.abs(dy);
@@ -3409,11 +3446,7 @@
       if (!canNext && !canPrev) {
         return false;
       }
-      const outgoingZoom = {
-        scale: this.state.scale,
-        translateX: this.state.translateX,
-        translateY: this.state.translateY,
-      };
+      const outgoingZoom = this.#snapOutgoingZoomToEdge(canNext);
       if (!this.#ensureCarouselOpen(this.state.itemIndex, outgoingZoom)) {
         return false;
       }
@@ -3540,20 +3573,16 @@
       const maxIndex = collection ? collection.items.length - 1 : 0;
       const pushRight =
         stepDx < 0 &&
-        prevTx <= -limitX + ZOOM_EDGE_EPSILON &&
+        Math.abs(prevTx - -limitX) <= ZOOM_EDGE_EPSILON &&
         this.state.itemIndex < maxIndex;
       const pushLeft =
         stepDx > 0 &&
-        prevTx >= limitX - ZOOM_EDGE_EPSILON &&
+        Math.abs(prevTx - limitX) <= ZOOM_EDGE_EPSILON &&
         this.state.itemIndex > 0;
       if (!pushRight && !pushLeft) {
         return false;
       }
-      const outgoingZoom = {
-        scale: this.state.scale,
-        translateX: this.state.translateX,
-        translateY: this.state.translateY,
-      };
+      const outgoingZoom = this.#snapOutgoingZoomToEdge(pushRight);
       if (!this.#ensureCarouselOpen(this.state.itemIndex, outgoingZoom)) {
         return false;
       }
@@ -4276,7 +4305,9 @@
             };
       }
       if (this.#phase === PHASE.SWIPE_CLOSE) {
-        const absY = Math.abs(this.renderState.translateY);
+        const absY = Math.abs(
+          this.renderState.translateY - this.#swipeCloseStartY,
+        );
         const morphProgress = Math.min(
           1,
           absY / (SWIPE_DOWN_THRESHOLD * SWIPE_CLOSE_TRIGGER_MULTIPLIER),
@@ -4514,13 +4545,14 @@
       const lastFocused = this.#lastFocused;
       const wasClosedViaSwipe =
         this.#phase === PHASE.SWIPE_CLOSE || this.#trackpadSwipeToClose;
+
+      // Capture visual state before cancelling motion or clearing carousel.
+      const startState = this.#captureCloseStartState();
+      // Read item after capture because an active carousel may switch dominant index.
       const item = this.#getCollectionItem(
         this.state.collectionIndex,
         this.state.itemIndex,
       );
-
-      // Capture visual state before cancelling motion or clearing carousel.
-      const startState = this.#captureCloseStartState();
 
       this.#cancelActiveMotion();
       this.#closeCleanupToken += 1;
@@ -4852,7 +4884,7 @@
         }
         return;
       }
-      const absY = Math.abs(translateY);
+      const absY = Math.abs(translateY - this.#swipeCloseStartY);
       const bgProgress = Math.min(1, absY / SWIPE_DOWN_THRESHOLD);
       const morphProgress = Math.min(
         1,
@@ -4979,8 +5011,8 @@
     #applyFriction(dx, dy) {
       let dDy = dy;
       let dDx = dx;
-      const ty = this.state.translateY;
-      const tx = this.state.translateX;
+      const ty = this.state.translateY - this.#swipeCloseStartY;
+      const tx = this.state.translateX - this.#swipeCloseStartX;
       const maxY = window.innerHeight / FRICTION_Y_MAX;
       const maxX = window.innerWidth / FRICTION_X_SCALE;
 
@@ -5524,6 +5556,7 @@
       this.#pendingTimers.forEach((id) => clearTimeout(id));
       this.#pendingTimers.clear();
       this.#uiHideTimer = null;
+      this.#uiHideDeadline = 0;
       this.#weakRefCleanupTimer = null;
 
       if (this.overlay && this.overlay.parentNode) {
