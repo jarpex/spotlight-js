@@ -117,14 +117,15 @@
   const MOUSE_WHEEL_NAV_THRESHOLD = 2;
   const TRACKPAD_SWIPE_THRESHOLD = 40;
   const WHEEL_GESTURE_IDLE_MS = 150;
-  const WHEEL_CONSUMED_MIN_MS = 200;
-  const WHEEL_CONSUMED_MIN_DECAY_FRAMES = 2;
+  const WHEEL_CONSUMED_MIN_MS = 220;
+  const WHEEL_CONSUMED_MIN_DECAY_FRAMES = 3;
   const WHEEL_CONSUMED_MAX_MIN_DELTA = 4;
+  const WHEEL_CONSUMED_REARM_MIN_DELTA = 8;
   const WHEEL_CONSUMED_ACCEL_MULTIPLIER = 2;
   const WHEEL_CONSUMED_ACCEL_OFFSET = 6;
-  const WHEEL_REVERSE_MIN_MS = 180;
-  const WHEEL_VERTICAL_BREAKOUT_RATIO = 2;
-  const WHEEL_VERTICAL_BREAKOUT_DELTA = 6;
+  const WHEEL_REVERSE_MIN_MS = 220;
+  const WHEEL_VERTICAL_BREAKOUT_RATIO = 2.5;
+  const WHEEL_VERTICAL_BREAKOUT_DELTA = 10;
   const DELTA_THRESHOLD_MIN = 1;
   const DELTA_DIFF_THRESHOLD = 1;
   const DOM_DELTA_PIXEL = 0;
@@ -491,6 +492,7 @@
   const createEmptyWheelGesture = () => ({
     state: WHEEL_STATE.IDLE,
     accumX: 0,
+    rearmAccumX: 0,
     reverseAccumX: 0,
     consumedSign: 0,
     lastAbsDeltaX: 0,
@@ -1397,6 +1399,7 @@
         const img = create('img', {
           class: 'spot-pager-img',
           draggable: 'false',
+          decoding: 'async',
           alt: '',
         });
         frame.appendChild(img);
@@ -1530,7 +1533,11 @@
         id: 'spot-transform',
         class: 'spot-transform',
       });
-      const img = create('img', { id: 'spot-img', draggable: 'false' });
+      const img = create('img', {
+        id: 'spot-img',
+        draggable: 'false',
+        decoding: 'async',
+      });
       const pager = this.#createPagerNodes();
 
       transform.appendChild(img);
@@ -1595,7 +1602,9 @@
       const onEnter = () => {
         this.#pointerOverUiCount += 1;
         this.#pointerOverUi = true;
-        this.#showUi();
+        if (this.#phase === PHASE.IDLE) {
+          this.#showUi();
+        }
       };
       const onLeave = () => {
         this.#pointerOverUiCount = Math.max(0, this.#pointerOverUiCount - 1);
@@ -1812,7 +1821,7 @@
       this.state.translateX += dx;
       this.state.translateY += dy;
       this.#constrainAndSync();
-      this.#startRenderLoop();
+      this.#syncRenderStateImmediate();
     }
 
     #bindTouchListeners() {
@@ -2159,6 +2168,7 @@
       g.idleTimer = this.#clearTimer(g.idleTimer);
       g.state = WHEEL_STATE.IDLE;
       g.accumX = 0;
+      g.rearmAccumX = 0;
       g.reverseAccumX = 0;
       g.consumedSign = 0;
       g.lastAbsDeltaX = 0;
@@ -2179,6 +2189,7 @@
       const g = this.#wheelGesture;
       g.state = WHEEL_STATE.CONSUMED;
       g.accumX = 0;
+      g.rearmAccumX = 0;
       g.reverseAccumX = 0;
       g.consumedSign = sign;
       g.lastAbsDeltaX = absDx;
@@ -2192,14 +2203,19 @@
       this.#navigateByDirection(dx > 0 ? 1 : -1);
     }
 
-    #isNewPhysicalWheelImpulse(g, absDx, elapsed) {
+    #canRearmAfterDecay(g, elapsed) {
       return (
         elapsed >= WHEEL_CONSUMED_MIN_MS &&
         g.decayFrames >= WHEEL_CONSUMED_MIN_DECAY_FRAMES &&
-        g.minAbsDeltaX <= WHEEL_CONSUMED_MAX_MIN_DELTA &&
-        absDx >
-          g.minAbsDeltaX * WHEEL_CONSUMED_ACCEL_MULTIPLIER +
-            WHEEL_CONSUMED_ACCEL_OFFSET
+        g.minAbsDeltaX <= WHEEL_CONSUMED_MAX_MIN_DELTA
+      );
+    }
+
+    #getRearmThreshold(g) {
+      return Math.max(
+        WHEEL_CONSUMED_REARM_MIN_DELTA,
+        g.minAbsDeltaX * WHEEL_CONSUMED_ACCEL_MULTIPLIER +
+          WHEEL_CONSUMED_ACCEL_OFFSET,
       );
     }
 
@@ -2213,6 +2229,11 @@
         sign === -g.consumedSign &&
         elapsed >= WHEEL_REVERSE_MIN_MS
       ) {
+        g.rearmAccumX = 0;
+        if (absDx < WHEEL_CONSUMED_REARM_MIN_DELTA) {
+          g.reverseAccumX = 0;
+          return;
+        }
         g.reverseAccumX += dx;
         if (Math.abs(g.reverseAccumX) >= TRACKPAD_SWIPE_THRESHOLD) {
           this.#triggerSwipeDirection(dx, absDx, now);
@@ -2224,9 +2245,18 @@
         g.decayFrames += 1;
       }
       g.minAbsDeltaX = Math.min(g.minAbsDeltaX, absDx);
-      if (this.#isNewPhysicalWheelImpulse(g, absDx, elapsed)) {
-        g.state = WHEEL_STATE.TRACKING;
-        g.accumX = dx;
+      // Require sustained frames above tail threshold so jitter spikes cannot rearm.
+      if (
+        sign === g.consumedSign &&
+        this.#canRearmAfterDecay(g, elapsed) &&
+        absDx > this.#getRearmThreshold(g)
+      ) {
+        g.rearmAccumX += dx;
+        if (Math.abs(g.rearmAccumX) >= TRACKPAD_SWIPE_THRESHOLD) {
+          this.#triggerSwipeDirection(dx, absDx, now);
+        }
+      } else {
+        g.rearmAccumX = 0;
       }
       g.lastAbsDeltaX = absDx;
     }
@@ -3461,7 +3491,7 @@
         this.#zoomAtPoint(factor, midX, midY);
       } else {
         this.#constrainAndSync();
-        this.#startRenderLoop();
+        this.#syncRenderStateImmediate();
       }
       state.pinchDist = dist;
       state.midX = midX;
@@ -3475,7 +3505,7 @@
         this.state.translateX += touch.clientX - state.lastX;
         this.state.translateY += touch.clientY - state.lastY;
         this.#constrainAndSync();
-        this.#startRenderLoop();
+        this.#syncRenderStateImmediate();
       } else if (state.mode === 'swipe-close') {
         const stepDx = touch.clientX - state.lastX;
         const stepDy = touch.clientY - state.lastY;
@@ -3486,7 +3516,7 @@
         const damped = this.#applyFriction(stepDx, stepDy);
         this.state.translateX += damped.dx;
         this.state.translateY += damped.dy;
-        this.#startRenderLoop();
+        this.#syncRenderStateImmediate();
       }
     }
 
@@ -4354,6 +4384,11 @@
     }
 
     #showOverlay() {
+      // Keep backdrop transparent until open animation drives it to 1.
+      if (this.nodes && this.nodes.bg) {
+        this.nodes.bg.style.transition = 'none';
+        this.nodes.bg.style.opacity = '0';
+      }
       this.overlay.style.display = 'block';
       this.overlay.setAttribute('aria-hidden', 'false');
       this.#lastFocused = document.activeElement;
@@ -4546,6 +4581,9 @@
       const safeSrc = this.#getSafeImageUrl(item.src);
       if (!safeSrc) {
         this.#updateCaption('Invalid image URL');
+        if (this.nodes.bg) {
+          this.nodes.bg.style.opacity = '1';
+        }
         this.#setPhase(PHASE.IDLE);
         this.#showUi();
         this.#announce('Invalid image URL blocked for safety.');
@@ -4574,6 +4612,9 @@
         img.onerror = null;
         this.#updateCaption('Failed to load image');
         img.style.opacity = '1';
+        if (this.nodes.bg) {
+          this.nodes.bg.style.opacity = '1';
+        }
         this.#setPhase(PHASE.IDLE);
         this.#showUi();
       };
@@ -4602,6 +4643,10 @@
       this.#currentSwipeBgOpacity = 1;
       this.#renderActive = false;
       this.#resetNodeOpacities();
+      if (this.#phase === PHASE.OPENING && this.nodes && this.nodes.bg) {
+        this.nodes.bg.style.transition = 'none';
+        this.nodes.bg.style.opacity = '0';
+      }
       if (this.#rafId !== null) {
         cancelAnimationFrame(this.#rafId);
         this.#rafId = null;
@@ -4788,6 +4833,21 @@
       );
     }
 
+    #syncRenderStateImmediate() {
+      this.#renderActive = false;
+      if (this.#rafId !== null) {
+        cancelAnimationFrame(this.#rafId);
+        this.#rafId = null;
+      }
+      this.renderState.scale = this.state.scale;
+      this.renderState.translateX = this.state.translateX;
+      this.renderState.translateY = this.state.translateY;
+      this.#applyTransform({ immediate: true });
+      if (this.#phase === PHASE.SWIPE_CLOSE) {
+        this.#updateSwipeVisuals(this.renderState.translateY);
+      }
+    }
+
     #zoomBy(factor) {
       if (!this.#canZoomNow() || !Number.isFinite(factor) || factor <= 0) {
         return;
@@ -4795,8 +4855,19 @@
       if (this.#carousel.active) {
         this.#abortCarouselToAnchor();
       }
-      this.state.scale = clamp(this.state.scale * factor, MIN_SCALE, MAX_SCALE);
-      this.#constrainAndSync();
+      const prevScale = this.state.scale;
+      const prevTx = this.state.translateX;
+      const prevTy = this.state.translateY;
+      const newScale = clamp(prevScale * factor, MIN_SCALE, MAX_SCALE);
+      const ratio = prevScale > 0 ? newScale / prevScale : 1;
+      this.state.scale = newScale;
+      this.state.translateX = prevTx * ratio;
+      this.state.translateY = prevTy * ratio;
+      if (newScale < prevScale) {
+        this.#constrainForZoomOut(prevScale, prevTx, prevTy);
+      } else {
+        this.#constrainAndSync();
+      }
       this.#startRenderLoop();
     }
 
@@ -4909,6 +4980,31 @@
       this.state.translateY = clamp(this.state.translateY, -limitY, limitY);
     }
 
+    #constrainForZoomOut(prevScale, prevTx, prevTy) {
+      const canvasRect = this.#getCanvasRect();
+      const cw = canvasRect.width;
+      const ch = canvasRect.height;
+      const currentW = this.state.fittedWidth * this.state.scale;
+      const currentH = this.state.fittedHeight * this.state.scale;
+      const overflowX = Math.max(0, (currentW - cw) * CENTER_OFFSET);
+      const overflowY = Math.max(0, (currentH - ch) * CENTER_OFFSET);
+      // Scale excess offset linearly to 0 at 100% so axes never snap sequentially.
+      const ratioToMin =
+        prevScale > MIN_SCALE
+          ? clamp(
+              (this.state.scale - MIN_SCALE) / (prevScale - MIN_SCALE),
+              0,
+              1,
+            )
+          : 0;
+      const limitX = Math.max(overflowX, Math.abs(prevTx) * ratioToMin);
+      const limitY = Math.max(overflowY, Math.abs(prevTy) * ratioToMin);
+      this.state.translateX =
+        clamp(this.state.translateX, -limitX, limitX) || 0;
+      this.state.translateY =
+        clamp(this.state.translateY, -limitY, limitY) || 0;
+    }
+
     #zoomAtPoint(factor, clientX, clientY) {
       const canvasRect = this.#getValidZoomMetrics(factor, clientX, clientY);
       if (!canvasRect) {
@@ -4917,6 +5013,8 @@
       const centerX = canvasRect.left + canvasRect.width * CENTER_OFFSET;
       const centerY = canvasRect.top + canvasRect.height * CENTER_OFFSET;
       const prevScale = this.state.scale;
+      const prevTx = this.state.translateX;
+      const prevTy = this.state.translateY;
       const minScale =
         this.#phase === PHASE.PINCHING ? MIN_PINCH_SCALE : MIN_SCALE;
       const newScale = clamp(prevScale * factor, minScale, MAX_SCALE);
@@ -4924,8 +5022,8 @@
       const ax = clientX - centerX;
       const ay = clientY - centerY;
       // Anchor zoom against state (not lagging renderState) to prevent drift.
-      const targetTx = ax - (ax - this.state.translateX) * ratio;
-      const targetTy = ay - (ay - this.state.translateY) * ratio;
+      const targetTx = ax - (ax - prevTx) * ratio;
+      const targetTy = ay - (ay - prevTy) * ratio;
       if (
         !Number.isFinite(newScale) ||
         !Number.isFinite(targetTx) ||
@@ -4940,14 +5038,11 @@
       if (this.#phase === PHASE.PINCHING || factor > 1) {
         this.#constrainForActiveZoom();
       } else {
-        this.#constrainAndSync();
+        this.#constrainForZoomOut(prevScale, prevTx, prevTy);
       }
 
       if (this.#phase === PHASE.PINCHING) {
-        this.renderState.scale = this.state.scale;
-        this.renderState.translateX = this.state.translateX;
-        this.renderState.translateY = this.state.translateY;
-        this.#applyTransform({ immediate: true });
+        this.#syncRenderStateImmediate();
         return;
       }
       this.#startRenderLoop();
@@ -5174,7 +5269,8 @@
         --spot-btn-bg: rgba(255,255,255,0.08);
         --spot-btn-border: rgba(255,255,255,0.1);
         --spot-shadow: 0 10px 40px rgba(0,0,0,0.45);
-        --spot-anim: 300ms cubic-bezier(.22,.9,.35,1);
+        --spot-anim-dur: 300ms;
+        --spot-anim: var(--spot-anim-dur) cubic-bezier(.22,.9,.35,1);
         --spot-font: system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;
         --spot-topbar-hide-y: -18px;
         --spot-caption-hide-y: 18px;
@@ -5198,21 +5294,20 @@
           background: rgba(245,245,245,0.98);
         }
       }
-      #spot-overlay { all: initial; display:none; position:fixed; inset:0; z-index:2147483646; font-family:var(--spot-font); -webkit-font-smoothing:antialiased; touch-action:none; direction: ltr; pointer-events:auto; }
+      #spot-overlay { all: initial; display:none; position:fixed; inset:0; z-index:2147483646; font-family:var(--spot-font); -webkit-font-smoothing:antialiased; touch-action:none; direction: ltr; pointer-events:auto; contain:layout style; isolation:isolate; }
       #spot-overlay, #spot-overlay * { -webkit-user-select:none; user-select:none; }
       #spot-bg { position:fixed; inset:0; background:var(--spot-bg); opacity:0; }
       #spot-shell { position:fixed; inset:0; pointer-events:none; outline:none; }
-      #spot-overlay.spot-open #spot-bg { opacity:1; }
       #spot-stage { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; z-index:2147483645; }
-      #spot-canvas { position:absolute; inset:0; overflow:hidden; pointer-events:auto; display:flex; align-items:center; justify-content:center; touch-action:none; }
-      #spot-pager-layer { position:absolute; inset:0; overflow:hidden; pointer-events:none; display:none; z-index:5; }
+      #spot-canvas { position:absolute; inset:0; overflow:hidden; pointer-events:auto; display:flex; align-items:center; justify-content:center; touch-action:none; contain:layout style; }
+      #spot-pager-layer { position:absolute; inset:0; overflow:hidden; pointer-events:none; display:none; z-index:5; contain:layout style; }
       #spot-pager-track { position:absolute; inset:0; will-change:transform; transform:translate3d(0px, 0px, 0); }
       .spot-pager-frame { position:absolute; top:0; height:100%; overflow:hidden; background:transparent; display:flex; align-items:center; justify-content:center; z-index:1; }
       .spot-pager-img { width:auto; height:auto; max-width:100%; max-height:100%; object-fit:contain; object-position:center; display:block; user-select:none; -webkit-user-drag:none; pointer-events:none; }
       #spot-transform { will-change:transform; touch-action:none; transform-origin:center center; cursor:default; }
       #spot-transform img { display:block; width:auto; height:auto; max-width:none; max-height:none; object-fit:contain; user-select:none; -webkit-user-drag:none; pointer-events:auto; }
       #spot-img { image-rendering:auto; }
-      .spot-nav { position:absolute; top:50%; transform:translateY(-50%); width:50px; height:50px; border-radius:50%; background:rgba(0,0,0,0.35); color:var(--spot-ui-fg); border:1px solid rgba(255,255,255,0.12); backdrop-filter:blur(6px); box-shadow:var(--spot-shadow); display:flex; align-items:center; justify-content:center; font-size:0; cursor:pointer; pointer-events:auto; opacity:1; transition:background var(--spot-anim), transform var(--spot-anim), opacity var(--spot-anim); z-index:2147483650; }
+      .spot-nav { position:absolute; top:50%; transform:translateY(-50%); width:50px; height:50px; border-radius:50%; background:rgba(0,0,0,0.35); color:var(--spot-ui-fg); border:1px solid rgba(255,255,255,0.12); backdrop-filter:blur(6px); box-shadow:var(--spot-shadow); display:flex; align-items:center; justify-content:center; font-size:0; cursor:pointer; pointer-events:auto; opacity:1; visibility:visible; transition:background var(--spot-anim), transform var(--spot-anim), opacity var(--spot-anim), visibility 0s linear 0s; z-index:2147483650; }
       .spot-nav svg { width:30px; height:30px; opacity:0.5; transition:opacity var(--spot-anim); }
       .spot-nav:hover { background: rgba(0,0,0,0.45); }
       .spot-nav:hover svg { opacity:1; }
@@ -5221,7 +5316,6 @@
       .spot-nav[data-dir="1"] { right:22px; --nav-offset: 40px; }
       #spot-ui { position:fixed; inset:0; pointer-events:none; display:flex; flex-direction:column; justify-content:space-between; gap:20px; z-index:2147483647; }
       .spot-topbar, .spot-caption { pointer-events:auto; background:var(--spot-ui-bg); color:var(--spot-ui-fg); box-shadow:var(--spot-shadow); backdrop-filter:blur(18px); }
-      #spot-ui.spot-ui-hidden .spot-topbar, #spot-ui.spot-ui-hidden .spot-caption { backdrop-filter:none; }
       .spot-topbar { display:flex; align-items:center; gap:18px; height:50px; }
       .spot-controls { margin-left:auto; display:flex; align-items:center; gap:10px; }
       .spot-controls svg { width:21px; height:21px; }
@@ -5232,11 +5326,11 @@
       .spot-btn:active { transform:none; }
       #spot-caption { padding:14px 18px; font-size:21px; line-height:1.45; color:var(--spot-muted); }
       #spot-caption.spot-caption-empty { opacity:0; pointer-events:none; }
-      #spot-overlay.spot-nav-hidden .spot-nav { opacity:0; pointer-events:none; backdrop-filter:none; transform:translateY(-50%) translateX(var(--nav-offset)); }
-      #spot-ui .spot-topbar, #spot-ui .spot-caption { transition:opacity var(--spot-anim), transform var(--spot-anim); will-change:opacity, transform; }
-      #spot-ui.spot-ui-hidden .spot-topbar { opacity:0; transform:translateY(var(--spot-topbar-hide-y)); pointer-events:none; }
-      #spot-ui.spot-ui-hidden .spot-caption { opacity:0; transform:translateY(var(--spot-caption-hide-y)); pointer-events:none; }
-      #spot-ui.spot-ui-visible .spot-topbar, #spot-ui.spot-ui-visible .spot-caption { opacity:1; transform:translateY(0); }
+      #spot-overlay.spot-nav-hidden .spot-nav { opacity:0; visibility:hidden; pointer-events:none; transform:translateY(-50%) translateX(var(--nav-offset)); transition:background var(--spot-anim), transform var(--spot-anim), opacity var(--spot-anim), visibility 0s linear var(--spot-anim-dur); }
+      #spot-ui .spot-topbar, #spot-ui .spot-caption { transition:opacity var(--spot-anim), transform var(--spot-anim), visibility 0s linear var(--spot-anim-dur); will-change:opacity, transform; }
+      #spot-ui.spot-ui-hidden .spot-topbar { opacity:0; visibility:hidden; transform:translateY(var(--spot-topbar-hide-y)); pointer-events:none; }
+      #spot-ui.spot-ui-hidden .spot-caption { opacity:0; visibility:hidden; transform:translateY(var(--spot-caption-hide-y)); pointer-events:none; }
+      #spot-ui.spot-ui-visible .spot-topbar, #spot-ui.spot-ui-visible .spot-caption { opacity:1; visibility:visible; transform:translateY(0); transition:opacity var(--spot-anim), transform var(--spot-anim), visibility 0s linear 0s; }
       @media (max-width:600px) {
         :root {
           --spot-topbar-hide-y: 18px;
@@ -5252,7 +5346,7 @@
         .spot-nav[data-dir="1"] { right:10px; --nav-offset: 20px; }
       }
       @media (prefers-reduced-motion: reduce) {
-        :root { --spot-anim: 0s; }
+        :root { --spot-anim-dur: 0s; }
       }
       .spot-calibration { position:fixed; inset:0; z-index:2147483660; background:rgba(0,0,0,0.85); display:flex; align-items:center; justify-content:center; opacity:0; pointer-events:none; transition:opacity 0.3s ease; }
       .spot-calibration.visible { opacity:1; pointer-events:auto; }

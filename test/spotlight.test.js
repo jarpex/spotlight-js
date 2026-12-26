@@ -611,6 +611,61 @@ describe('Spotlight JS', () => {
     env.win._advance(900);
     assert.equal(S.instance.state.itemIndex, 1);
 
+    // Tail jitter spike followed by 2px inertia and slow reverse drift stays on 1 image.
+    const noisyTail = [
+      [20, 0, 0],
+      [25, 0, 0],
+      [15, 0, 0],
+      [8, 0, 0],
+      [3, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [12, 0, 0],
+      [2, 0, 0],
+      [2, 0, 0],
+      [2, 0, 0],
+      [2, 0, 0],
+      [2, 0, 0],
+      [2, 0, 0],
+      [2, 0, 0],
+      [2, 0, 0],
+      [2, 0, 0],
+      [2, 0, 0],
+      [-2, 0, 0],
+      [-2, 0, 0],
+      [-2, 0, 0],
+      [-2, 0, 0],
+      [-2, 0, 0],
+      [-2, 0, 0],
+      [-2, 0, 0],
+      [-2, 0, 0],
+      [-2, 0, 0],
+      [-2, 0, 0],
+    ];
+    for (const [dx, dy, wd] of noisyTail) {
+      env.win._advance(20);
+      canvas.dispatchEvent(
+        env.makeEvent('wheel', {
+          deltaX: dx,
+          deltaY: dy,
+          deltaMode: 0,
+          wheelDelta: wd,
+          ctrlKey: false,
+          clientX: 500,
+          clientY: 400,
+        }),
+      );
+    }
+    assert.equal(nodes.counter.textContent, '3 / 5');
+    env.win._advance(900);
+
     // A distinct normal second swipe (10-16px peak) during 1px tail advances cleanly.
     const secondGesture = [
       [20, 0, 0],
@@ -646,7 +701,7 @@ describe('Spotlight JS', () => {
         }),
       );
     }
-    assert.equal(nodes.counter.textContent, '4 / 5');
+    assert.equal(nodes.counter.textContent, '5 / 5');
 
     // Vertical downward swipe breaks out of trailing horizontal inertia.
     canvas.dispatchEvent(
@@ -1075,7 +1130,7 @@ describe('Spotlight JS', () => {
     env.win._advance(400);
     assert.equal(S.instance.state.scale, 2);
 
-    // Starting swipe from center pans toward edge without opening pager.
+    // Starting swipe from center pans toward edge immediately (1:1) without opening pager.
     canvas.dispatchEvent(
       env.makeEvent('touchstart', {
         touches: [{ identifier: 3, clientX: 350, clientY: 422 }],
@@ -1087,6 +1142,7 @@ describe('Spotlight JS', () => {
       }),
     );
     assert.equal(nodes.pagerLayer.style.display, 'none');
+    assert.equal(S.instance.renderState.translateX, -195);
     canvas.dispatchEvent(
       env.makeEvent('touchend', {
         touches: [],
@@ -1142,5 +1198,77 @@ describe('Spotlight JS', () => {
     assert.equal(S.instance.state.itemIndex, 1);
     assert.equal(S.instance.state.scale, 1);
     assert.equal(S.instance.state.translateX, 0);
+  });
+
+  it('keeps backdrop transparent before open frame and converges zoom-out smoothly on both axes', () => {
+    const env = createMockEnv({ width: 1000, height: 800, mac: true });
+    env.addGallery();
+    vm.runInContext(SRC_CODE, env.ctx);
+    const S = env.win.Spotlight;
+    S.open(0, 0);
+    const { nodes } = S.instance;
+    const { canvas } = nodes;
+    nodes.canvas._rect = {
+      left: 0,
+      top: 0,
+      width: 1000,
+      height: 800,
+      right: 1000,
+      bottom: 800,
+    };
+    assert.equal(nodes.bg.style.opacity, '0');
+    env.win._flush(40, 20);
+    assert.equal(nodes.bg.style.opacity, '1');
+
+    // Zoom in toward upper-left corner on 1000x500 image (height still < 800 at 1.5x).
+    for (let i = 0; i < 4; i++) {
+      canvas.dispatchEvent(
+        env.makeEvent('wheel', {
+          deltaX: 0,
+          deltaY: -10,
+          deltaMode: 0,
+          ctrlKey: true,
+          clientX: 200,
+          clientY: 200,
+        }),
+      );
+    }
+    const zoomedTx = S.instance.state.translateX;
+    const zoomedTy = S.instance.state.translateY;
+    assert.ok(zoomedTx > 0);
+    assert.ok(zoomedTy > 0);
+
+    // First zoom-out step must converge Y smoothly instead of slamming it to 0.
+    canvas.dispatchEvent(
+      env.makeEvent('wheel', {
+        deltaX: 0,
+        deltaY: 10,
+        deltaMode: 0,
+        ctrlKey: true,
+        clientX: 500,
+        clientY: 400,
+      }),
+    );
+    assert.ok(S.instance.state.translateY > zoomedTy * 0.5);
+    assert.ok(S.instance.state.translateY < zoomedTy);
+    assert.ok(S.instance.state.translateX > zoomedTx * 0.5);
+    assert.ok(S.instance.state.translateX < zoomedTx);
+
+    // Button zoom-out must also shrink X and Y smoothly toward center.
+    const btnTx = S.instance.state.translateX;
+    const btnTy = S.instance.state.translateY;
+    nodes.zoomOut.dispatchEvent(env.makeEvent('click'));
+    assert.ok(S.instance.state.translateY > 0);
+    assert.ok(S.instance.state.translateY < btnTy);
+    assert.ok(S.instance.state.translateX > 0);
+    assert.ok(S.instance.state.translateX < btnTx);
+
+    // Further zoom-out reaches exact (0, 0) at 100%.
+    for (let i = 0; i < 6; i++) {
+      nodes.zoomOut.dispatchEvent(env.makeEvent('click'));
+    }
+    assert.equal(S.instance.state.scale, 1);
+    assert.equal(S.instance.state.translateX, 0);
+    assert.equal(S.instance.state.translateY, 0);
   });
 });
