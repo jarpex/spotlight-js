@@ -4,9 +4,9 @@ const prettierConfig = require('eslint-config-prettier');
 module.exports = [
   { ignores: ['dist/', 'node_modules/', '.cache/'] },
 
-  // Configuration files (Node.js / CommonJS)
+  // Configuration and test files (Node.js / CommonJS)
   {
-    files: ['*.config.js', 'vite.config.*.js', 'scripts/*.js'],
+    files: ['*.config.js', 'vite.config.*.js', 'scripts/*.js', 'test/*.js'],
     languageOptions: {
       sourceType: 'commonjs',
       globals: {

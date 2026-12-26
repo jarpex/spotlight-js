@@ -1,0 +1,929 @@
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const { execSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+const SRC_CODE = fs.readFileSync(
+  path.join(ROOT_DIR, 'src', 'spotlight.js'),
+  'utf8',
+);
+const DIST_FILE = path.join(ROOT_DIR, 'dist', 'spotlight.min.js');
+
+function createMockEnv({ width = 1000, height = 800, mac = true } = {}) {
+  let nowMs = 1000;
+  let nextTimerId = 1;
+  let nextRafId = 1;
+  const timers = new Map();
+  const rafs = new Map();
+  const docListeners = new Map();
+  const winListeners = new Map();
+
+  const makeClassList = (el) => {
+    const set = new Set();
+    const sync = () => {
+      el.className = Array.from(set).join(' ');
+    };
+    return {
+      add: (...cls) => {
+        cls.forEach((c) => c && set.add(c));
+        sync();
+      },
+      remove: (...cls) => {
+        cls.forEach((c) => set.delete(c));
+        sync();
+      },
+      contains: (c) => set.has(c),
+      _reset: (str) => {
+        set.clear();
+        String(str || '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .forEach((c) => set.add(c));
+      },
+    };
+  };
+
+  const makeStyle = () =>
+    new Proxy(
+      {},
+      {
+        get: (t, k) => (k in t ? t[k] : ''),
+        set: (t, k, v) => {
+          t[k] = String(v);
+          return true;
+        },
+      },
+    );
+
+  const matchesSimple = (el, sel) => {
+    if (!el || el.nodeType !== 1) {
+      return false;
+    }
+    return sel
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .some((part) => {
+        if (part.startsWith('.')) {
+          return el.classList.contains(part.slice(1));
+        }
+        if (part.startsWith('#')) {
+          return el.id === part.slice(1);
+        }
+        if (part.includes(':not(')) {
+          return false;
+        }
+        return (el.tagName || '').toLowerCase() === part.toLowerCase();
+      });
+  };
+
+  const createEl = (tag) => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const el = {
+      nodeType: 1,
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      childNodes: [],
+      parentNode: null,
+      parentElement: null,
+      dataset: {},
+      style: makeStyle(),
+      className: '',
+      id: '',
+      _text: '',
+      naturalWidth: 0,
+      naturalHeight: 0,
+      complete: false,
+      width: 0,
+      height: 0,
+      _rect: {
+        left: 20,
+        top: 200,
+        width: 150,
+        height: 75,
+        right: 170,
+        bottom: 275,
+      },
+      _computedStyle: {
+        borderRadius: '0px',
+        objectFit: 'cover',
+        objectPosition: 'center center',
+        filter: 'none',
+        display: 'block',
+      },
+      _listeners: listeners,
+      get textContent() {
+        return el._text;
+      },
+      set textContent(v) {
+        el._text = String(v);
+      },
+      get src() {
+        return attrs.get('src') || '';
+      },
+      set src(v) {
+        attrs.set('src', String(v));
+        el.complete = true;
+        if (String(v).endsWith('.svg')) {
+          el.naturalWidth = 0;
+          el.naturalHeight = 0;
+        } else {
+          el.naturalWidth = 1000;
+          el.naturalHeight = 500;
+        }
+        if (typeof el.onload === 'function') {
+          const fn = el.onload;
+          el.onload = null;
+          fn();
+        }
+      },
+      get currentSrc() {
+        return attrs.get('src') || '';
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === 'id') {
+          el.id = String(v);
+        }
+        if (k === 'class') {
+          el.className = String(v);
+          el.classList._reset(v);
+        }
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      removeAttribute(k) {
+        if (k === 'id') {
+          el.id = '';
+        }
+        attrs.delete(k);
+      },
+      hasAttribute(k) {
+        return attrs.has(k);
+      },
+      appendChild(child) {
+        el.childNodes.push(child);
+        if (child.nodeType === 1) {
+          el.children.push(child);
+          child.parentNode = el;
+          child.parentElement = el;
+        }
+        return child;
+      },
+      removeChild(child) {
+        el.childNodes = el.childNodes.filter((c) => c !== child);
+        el.children = el.children.filter((c) => c !== child);
+        child.parentNode = null;
+        child.parentElement = null;
+      },
+      remove() {
+        if (el.parentNode) {
+          el.parentNode.removeChild(el);
+        }
+      },
+      cloneNode() {
+        return createEl(el.tagName);
+      },
+      addEventListener(type, fn, opts) {
+        if (!listeners.has(type)) {
+          listeners.set(type, []);
+        }
+        listeners.get(type).push({ fn, opts });
+        if (opts && opts.signal) {
+          opts.signal.addEventListener('abort', () =>
+            el.removeEventListener(type, fn),
+          );
+        }
+      },
+      removeEventListener(type, fn) {
+        if (listeners.has(type)) {
+          listeners.set(
+            type,
+            listeners.get(type).filter((entry) => entry.fn !== fn),
+          );
+        }
+      },
+      dispatchEvent(ev) {
+        ev.target = ev.target || el;
+        let cur = el;
+        while (cur) {
+          const list = cur._listeners
+            ? (cur._listeners.get(ev.type) || []).slice()
+            : [];
+          for (const entry of list) {
+            entry.fn.call(cur, ev);
+            if (ev._stopped) {
+              return;
+            }
+          }
+          cur = cur.parentNode;
+        }
+      },
+      getBoundingClientRect() {
+        return { ...el._rect };
+      },
+      matches(sel) {
+        return matchesSimple(el, sel);
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          if (matchesSimple(cur, sel)) {
+            return cur;
+          }
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelector(sel) {
+        return el.querySelectorAll(sel)[0] || null;
+      },
+      querySelectorAll(sel) {
+        const res = [];
+        const walk = (node) => {
+          for (const ch of node.children) {
+            if (matchesSimple(ch, sel)) {
+              res.push(ch);
+            }
+            walk(ch);
+          }
+        };
+        walk(el);
+        return res;
+      },
+      focus() {
+        doc.activeElement = el;
+      },
+      setPointerCapture() {},
+      releasePointerCapture() {},
+    };
+    el.classList = makeClassList(el);
+    return el;
+  };
+
+  const html = createEl('html');
+  const head = createEl('head');
+  const body = createEl('body');
+  html.appendChild(head);
+  html.appendChild(body);
+
+  const doc = {
+    documentElement: html,
+    head,
+    body,
+    activeElement: body,
+    fullscreenElement: null,
+    _listeners: docListeners,
+    createElement: createEl,
+    createElementNS: (_ns, tag) => createEl(tag),
+    createTextNode: (txt) => ({ nodeType: 3, textContent: String(txt) }),
+    getElementById: (id) => html.querySelectorAll(`#${id}`)[0] || null,
+    querySelector: (sel) => html.querySelector(sel),
+    querySelectorAll: (sel) => html.querySelectorAll(sel),
+    addEventListener(type, fn, opts) {
+      if (!docListeners.has(type)) {
+        docListeners.set(type, []);
+      }
+      docListeners.get(type).push({ fn, opts });
+    },
+    removeEventListener(type, fn) {
+      if (docListeners.has(type)) {
+        docListeners.set(
+          type,
+          docListeners.get(type).filter((entry) => entry.fn !== fn),
+        );
+      }
+    },
+  };
+  html.parentNode = doc;
+
+  const lsMap = new Map([['spotlight-natural-scrolling', 'false']]);
+
+  class MockImage {
+    constructor() {
+      this.naturalWidth = 1000;
+      this.naturalHeight = 500;
+      this.complete = true;
+    }
+    set src(_v) {
+      if (typeof this.onload === 'function') {
+        this.onload();
+      }
+    }
+    decode() {
+      return Promise.resolve();
+    }
+  }
+
+  class MockResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      MockResizeObserver.instances.push(this);
+    }
+    observe(target) {
+      this.target = target;
+    }
+    disconnect() {}
+    trigger() {
+      this.cb([{ target: this.target }]);
+    }
+  }
+  MockResizeObserver.instances = [];
+
+  const win = {
+    document: doc,
+    location: { href: 'https://example.com/' },
+    innerWidth: width,
+    innerHeight: height,
+    performance: { now: () => nowMs },
+    localStorage: {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => lsMap.set(k, String(v)),
+    },
+    navigator: {
+      platform: mac ? 'MacIntel' : 'iPhone',
+      userAgentData: { platform: mac ? 'macOS' : 'iOS' },
+    },
+    URL,
+    Image: MockImage,
+    HTMLImageElement: function () {},
+    Node: { ELEMENT_NODE: 1 },
+    AbortController,
+    WeakRef,
+    ResizeObserver: MockResizeObserver,
+    matchMedia: () => ({ matches: false }),
+    getComputedStyle: (el) => ({
+      ...el._computedStyle,
+      display: el.style.display || 'block',
+    }),
+    requestAnimationFrame: (fn) => {
+      const id = nextRafId++;
+      rafs.set(id, fn);
+      return id;
+    },
+    cancelAnimationFrame: (id) => rafs.delete(id),
+    setTimeout: (fn, delay = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, at: nowMs + delay });
+      return id;
+    },
+    clearTimeout: (id) => timers.delete(id),
+    addEventListener(type, fn, opts) {
+      if (!winListeners.has(type)) {
+        winListeners.set(type, []);
+      }
+      winListeners.get(type).push({ fn, opts });
+      if (opts && opts.signal) {
+        opts.signal.addEventListener('abort', () =>
+          win.removeEventListener(type, fn),
+        );
+      }
+    },
+    removeEventListener(type, fn) {
+      if (winListeners.has(type)) {
+        winListeners.set(
+          type,
+          winListeners.get(type).filter((entry) => entry.fn !== fn),
+        );
+      }
+    },
+    _dispatch(type, ev) {
+      for (const entry of (winListeners.get(type) || []).slice()) {
+        entry.fn(ev);
+      }
+    },
+    _advance(ms) {
+      const end = nowMs + ms;
+      let guard = 0;
+      while (guard++ < 5000) {
+        const pendingRafs = Array.from(rafs.entries());
+        if (pendingRafs.length) {
+          nowMs = Math.min(end, nowMs + 16);
+          rafs.clear();
+          for (const [, fn] of pendingRafs) {
+            fn(nowMs);
+          }
+          if (nowMs >= end) {
+            break;
+          }
+          continue;
+        }
+        let earliest = null;
+        for (const [id, timer] of timers.entries()) {
+          if (timer.at <= end && (!earliest || timer.at < earliest.at)) {
+            earliest = { id, ...timer };
+          }
+        }
+        if (!earliest) {
+          break;
+        }
+        nowMs = earliest.at;
+        timers.delete(earliest.id);
+        earliest.fn();
+      }
+      nowMs = end;
+    },
+    _flush(steps = 1, dt = 16) {
+      for (let i = 0; i < steps; i++) {
+        nowMs += dt;
+        const list = Array.from(rafs.entries());
+        rafs.clear();
+        for (const [, fn] of list) {
+          fn(nowMs);
+        }
+      }
+    },
+  };
+  win.window = win;
+
+  const ctx = vm.createContext({
+    ...win,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+    Promise,
+    Error,
+    TypeError,
+    RegExp,
+    Boolean,
+  });
+
+  const makeEvent = (type, extra = {}) => ({
+    type,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation() {
+      this._stopped = true;
+    },
+    ...extra,
+  });
+
+  const addGallery = (tag = 'div', cls = 'gallery', srcs = null) => {
+    const container = createEl(tag);
+    if (cls) {
+      container.classList.add(cls);
+    }
+    const list =
+      srcs ||
+      Array.from({ length: 5 }, (_, i) => `https://example.com/${i}.jpg`);
+    const imgs = list.map((src, i) => {
+      const img = createEl('img');
+      img.setAttribute('src', src);
+      img.setAttribute('alt', `Photo ${i}`);
+      container.appendChild(img);
+      return img;
+    });
+    body.appendChild(container);
+    return { container, imgs };
+  };
+
+  return {
+    win,
+    doc,
+    ctx,
+    makeEvent,
+    addGallery,
+    countStyles: () =>
+      head.children.filter((child) => child.id === 'spotlight-styles').length,
+  };
+}
+
+function openViewer(env, code, index = 0, w = 1000, h = 800) {
+  vm.runInContext(code, env.ctx);
+  const S = env.win.Spotlight;
+  S.open(0, index);
+  const { nodes } = S.instance;
+  nodes.canvas._rect = {
+    left: 0,
+    top: 0,
+    width: w,
+    height: h,
+    right: w,
+    bottom: h,
+  };
+  env.win._flush(40, 20);
+  return { S, nodes, canvas: nodes.canvas };
+}
+
+describe('Spotlight JS', () => {
+  it('merges partial config and guards maxDataUrlLength against invalid overrides', () => {
+    const env = createMockEnv();
+    env.addGallery();
+    vm.runInContext(SRC_CODE, env.ctx);
+    const S = env.win.Spotlight;
+
+    S.config = { allowLocalFiles: true, maxDataUrlLength: -5 };
+    assert.equal(S.config.allowLocalFiles, true);
+    assert.equal(S.config.maxDataUrlLength, 2_000_000);
+    assert.ok(S.config.allowedDataImageMimeTypes.includes('image/png'));
+
+    S.config.allowLocalFiles = false;
+    assert.equal(S.config.allowLocalFiles, false);
+
+    // Oversized data URL must be blocked even when maxDataUrlLength was set to -5.
+    const huge = `data:image/png;base64,${'A'.repeat(2_000_010)}`;
+    env.addGallery('section', 'huge', [huge]);
+    S.config = { autoInitRootSelector: '.huge', maxDataUrlLength: -5 };
+    S.rescan();
+    S.open(0, 0);
+    assert.equal(S.instance.nodes.caption.textContent, 'Invalid image URL');
+  });
+
+  it('uses unified fitted dimensions, baseScale === 1, and SVG fallback', () => {
+    const env = createMockEnv({ width: 390, height: 844, mac: false });
+    env.addGallery('article', '', [
+      'https://example.com/0.jpg',
+      'https://example.com/1.svg',
+    ]);
+    const { S, nodes } = openViewer(env, SRC_CODE, 0, 390, 844);
+
+    assert.equal(S.instance.state.fittedWidth, 390);
+    assert.equal(S.instance.state.fittedHeight, 195);
+    assert.equal(S.instance.state.baseScale, 1);
+    assert.equal(nodes.zoomDisplay.textContent, '100%');
+
+    S.instance.close();
+    env.win._advance(700);
+    S.open(0, 1);
+    env.win._flush(40, 20);
+    assert.ok(S.instance.state.fittedWidth > 0);
+    assert.ok(S.instance.state.fittedHeight > 0);
+    assert.equal(S.instance.state.baseScale, 1);
+  });
+
+  it('advances strictly one image per macOS Safari trackpad gesture without waking UI', () => {
+    const env = createMockEnv({ width: 1000, height: 800, mac: true });
+    env.addGallery();
+    const { S, nodes, canvas } = openViewer(env, SRC_CODE, 0, 1000, 800);
+
+    env.win._advance(2000);
+    const hiddenClass = nodes.ui.className;
+
+    const stream = [
+      [15, 0, 0],
+      [20, 0, 0],
+      [25, 0, 0], // triggers slide 1 -> consumed
+      [18, 0, 0],
+      [12, 0, 0],
+      [8, 0, 0],
+      [6, 0, 0], // dip stops at 6 (> 4), never decays to a fresh gesture
+      [18, 0.5, 120],
+      [25, 0.6, 120],
+      [30, 0, 0],
+      [12, 0, 0],
+      [4, 0, 0],
+      [2, 0, 0],
+      [1, 0, 0],
+      [-5, 0, 0],
+      [2, 0, 0],
+    ];
+    for (const [dx, dy, wd] of stream) {
+      env.win._advance(20);
+      canvas.dispatchEvent(
+        env.makeEvent('wheel', {
+          deltaX: dx,
+          deltaY: dy,
+          deltaMode: 0,
+          wheelDelta: wd,
+          ctrlKey: false,
+          clientX: 500,
+          clientY: 400,
+        }),
+      );
+    }
+
+    assert.equal(nodes.counter.textContent, '2 / 5');
+    assert.equal(nodes.ui.className, hiddenClass);
+    env.win._advance(900);
+    assert.equal(S.instance.state.itemIndex, 1);
+
+    // A distinct second swipe after momentum decayed below 4px advances cleanly.
+    const secondGesture = [
+      [20, 0, 0],
+      [25, 0, 0],
+      [15, 0, 0],
+      [8, 0, 0],
+      [3, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [1, 0, 0],
+      [22, 0, 0],
+      [24, 0, 0],
+    ];
+    for (const [dx, dy, wd] of secondGesture) {
+      env.win._advance(20);
+      canvas.dispatchEvent(
+        env.makeEvent('wheel', {
+          deltaX: dx,
+          deltaY: dy,
+          deltaMode: 0,
+          wheelDelta: wd,
+          ctrlKey: false,
+          clientX: 500,
+          clientY: 400,
+        }),
+      );
+    }
+    assert.equal(nodes.counter.textContent, '4 / 5');
+
+    // Vertical downward swipe breaks out of trailing horizontal inertia.
+    canvas.dispatchEvent(
+      env.makeEvent('wheel', {
+        deltaX: 1,
+        deltaY: 20,
+        deltaMode: 0,
+        wheelDelta: 0,
+        ctrlKey: false,
+        clientX: 500,
+        clientY: 400,
+      }),
+    );
+    assert.ok(S.instance.state.translateY > 0);
+  });
+
+  it('chains rapid keyboard navigation without waking hidden UI and traps Tab focus', () => {
+    const env = createMockEnv({ width: 1000, height: 800, mac: true });
+    env.addGallery();
+    const { S, nodes } = openViewer(env, SRC_CODE, 0, 1000, 800);
+
+    env.win._advance(2000);
+    const hiddenClass = nodes.ui.className;
+    env.win._dispatch(
+      'keydown',
+      env.makeEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight' }),
+    );
+    env.win._flush(2, 16);
+    env.win._dispatch(
+      'keydown',
+      env.makeEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight' }),
+    );
+    assert.equal(nodes.counter.textContent, '3 / 5');
+    assert.equal(nodes.ui.className, hiddenClass);
+    env.win._advance(900);
+    assert.equal(S.instance.state.itemIndex, 2);
+
+    assert.equal(nodes.shell.getAttribute('tabindex'), '-1');
+    env.win._dispatch(
+      'keydown',
+      env.makeEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey: false }),
+    );
+    assert.equal(env.doc.activeElement.tagName, 'BUTTON');
+  });
+
+  it('keeps zoom anchor exact for rapid ctrl+wheel, Safari gesture, and touch pinch+pan', () => {
+    const env = createMockEnv({ width: 1000, height: 800, mac: true });
+    env.addGallery();
+    const { S, canvas } = openViewer(env, SRC_CODE, 0, 1000, 800);
+
+    for (let i = 0; i < 5; i++) {
+      canvas.dispatchEvent(
+        env.makeEvent('wheel', {
+          deltaX: 0,
+          deltaY: -20,
+          deltaMode: 0,
+          ctrlKey: true,
+          clientX: 800,
+          clientY: 300,
+        }),
+      );
+    }
+    const expectedScale = Math.pow(1.2, 5);
+    assert.ok(Math.abs(S.instance.state.scale - expectedScale) < 0.001);
+    const expectedTx = Math.max(
+      -500 * (expectedScale - 1),
+      300 * (1 - expectedScale),
+    );
+    assert.ok(Math.abs(S.instance.state.translateX - expectedTx) < 0.5);
+
+    S.instance.close();
+    env.win._advance(700);
+    S.open(0, 0);
+    env.win._flush(40, 20);
+    canvas.dispatchEvent(
+      env.makeEvent('gesturestart', { scale: 1, clientX: 750, clientY: 400 }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('gesturechange', { scale: 2, clientX: 750, clientY: 400 }),
+    );
+    assert.equal(S.instance.renderState.scale, 2);
+    assert.equal(S.instance.state.translateX, -250);
+    canvas.dispatchEvent(env.makeEvent('gestureend', { scale: 2 }));
+
+    // Missing (0, 0) coords before any pointer move fall back to canvas center.
+    const centerEnv = createMockEnv({ width: 1000, height: 800, mac: true });
+    centerEnv.addGallery();
+    const centered = openViewer(centerEnv, SRC_CODE, 0, 1000, 800);
+    centered.canvas.dispatchEvent(
+      centerEnv.makeEvent('gesturestart', {
+        scale: 1,
+        clientX: 0,
+        clientY: 0,
+      }),
+    );
+    centered.canvas.dispatchEvent(
+      centerEnv.makeEvent('gesturechange', {
+        scale: 2,
+        clientX: 0,
+        clientY: 0,
+      }),
+    );
+    assert.equal(centered.S.instance.state.scale, 2);
+    assert.equal(centered.S.instance.state.translateX, 0);
+    assert.equal(centered.S.instance.state.translateY, 0);
+    centered.canvas.dispatchEvent(
+      centerEnv.makeEvent('gestureend', { scale: 2 }),
+    );
+
+    S.instance.close();
+    env.win._advance(700);
+    S.open(0, 0);
+    env.win._flush(40, 20);
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [
+          { identifier: 1, clientX: 600, clientY: 400 },
+          { identifier: 2, clientX: 700, clientY: 400 },
+        ],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [
+          { identifier: 1, clientX: 600, clientY: 400 },
+          { identifier: 2, clientX: 800, clientY: 400 },
+        ],
+      }),
+    );
+    assert.equal(S.instance.state.scale, 2);
+    assert.equal(S.instance.state.translateX, -100);
+  });
+
+  it('handles phone flick commit, diagonal swipe-close, 2nd finger cancel, and Telegram divider', () => {
+    const env = createMockEnv({ width: 390, height: 844, mac: false });
+    env.addGallery();
+    const { S, nodes, canvas } = openViewer(env, SRC_CODE, 1, 390, 844);
+
+    // Quick flick with delayed touchend.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 1, clientX: 300, clientY: 400 }],
+      }),
+    );
+    env.win._advance(20);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 1, clientX: 280, clientY: 400 }],
+      }),
+    );
+    env.win._advance(40);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 1, clientX: 240, clientY: 400 }],
+      }),
+    );
+    env.win._advance(20);
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 1, clientX: 240, clientY: 400 }],
+      }),
+    );
+    assert.equal(nodes.counter.textContent, '3 / 5');
+    env.win._advance(800);
+    assert.equal(S.instance.state.itemIndex, 2);
+
+    // Slight downward diagonal enters swipe-close, not horizontal paging.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 2, clientX: 200, clientY: 300 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 2, clientX: 210, clientY: 311 }],
+      }),
+    );
+    assert.equal(nodes.pagerLayer.style.display, 'none');
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 2, clientX: 210, clientY: 311 }],
+      }),
+    );
+    env.win._advance(400);
+
+    // Telegram-style overlapping divider sweeps symmetrically in both directions.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 3, clientX: 300, clientY: 400 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 3, clientX: 105, clientY: 400 }],
+      }),
+    );
+    const frames = nodes.pagerTrack.children;
+    assert.equal(frames[1].style.clipPath, 'inset(0px 24.0000px 0px 0px)');
+    assert.equal(frames[2].style.clipPath, 'inset(0px 0px 0px 24.0000px)');
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 3, clientX: 495, clientY: 400 }],
+      }),
+    );
+    assert.equal(frames[0].style.clipPath, 'inset(0px 24.0000px 0px 0px)');
+    assert.equal(frames[1].style.clipPath, 'inset(0px 0px 0px 24.0000px)');
+    assert.equal(frames[2].style.clipPath, '');
+
+    // Adding a second finger cancels paging cleanly.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [
+          { identifier: 3, clientX: 495, clientY: 400 },
+          { identifier: 4, clientX: 200, clientY: 400 },
+        ],
+      }),
+    );
+    assert.equal(nodes.pagerLayer.style.display, 'none');
+    assert.equal(nodes.transform.style.visibility, '');
+  });
+
+  it('reveals static thumbnail before hiding overlay and locks scroll until close completes', () => {
+    const env = createMockEnv({ width: 1000, height: 800, mac: true });
+    const g = env.addGallery();
+    const { S } = openViewer(env, SRC_CODE, 0, 1000, 800);
+
+    assert.equal(g.imgs[0].style.visibility, 'hidden');
+    S.instance.close();
+    assert.equal(env.doc.documentElement.style.overflow, 'hidden');
+    env.win._flush(28, 20);
+    assert.equal(g.imgs[0].style.visibility, '');
+    assert.equal(S.instance.overlay.style.display, 'block');
+    env.win._flush(1, 16);
+    assert.equal(S.instance.overlay.style.display, 'none');
+    assert.equal(env.doc.documentElement.style.overflow, '');
+  });
+
+  it('preserves auto-init on rescan, avoids duplicate styles, and supports custom selector', () => {
+    const env = createMockEnv();
+    const g1 = env.addGallery();
+    vm.runInContext(SRC_CODE, env.ctx);
+    const S = env.win.Spotlight;
+
+    S.rescan();
+    assert.equal(env.countStyles(), 1);
+    const g2 = env.addGallery();
+    g2.imgs[0].dispatchEvent(env.makeEvent('click'));
+    assert.equal(S.instance.state.open, true);
+    S.instance.close();
+    env.win._advance(700);
+
+    S.config = { autoInitRootSelector: '.my-photos' };
+    const custom = env.addGallery('section', 'my-photos');
+    S.rescan();
+    assert.equal(g1.container.dataset.spotlightCollectionIndex, undefined);
+    custom.imgs[1].dispatchEvent(env.makeEvent('click'));
+    assert.equal(S.instance.state.open, true);
+    assert.equal(S.instance.state.itemIndex, 1);
+  });
+
+  it('exports window.Spotlight in optimized and no-auto-init builds', () => {
+    execSync('npm run build:no-auto-init', { cwd: ROOT_DIR, stdio: 'ignore' });
+    const noAutoEnv = createMockEnv();
+    const g = noAutoEnv.addGallery();
+    vm.runInContext(fs.readFileSync(DIST_FILE, 'utf8'), noAutoEnv.ctx);
+    g.imgs[0].dispatchEvent(noAutoEnv.makeEvent('click'));
+    assert.equal(noAutoEnv.win.Spotlight.instance, null);
+    noAutoEnv.win.Spotlight.init();
+    g.imgs[0].dispatchEvent(noAutoEnv.makeEvent('click'));
+    assert.equal(noAutoEnv.win.Spotlight.instance.state.open, true);
+
+    execSync('npm run build', { cwd: ROOT_DIR, stdio: 'ignore' });
+    const distEnv = createMockEnv();
+    distEnv.addGallery();
+    vm.runInContext(fs.readFileSync(DIST_FILE, 'utf8'), distEnv.ctx);
+    assert.equal(typeof distEnv.win.Spotlight.open, 'function');
+    assert.equal(typeof distEnv.win.Spotlight.rescan, 'function');
+  });
+});
