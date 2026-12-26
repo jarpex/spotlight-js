@@ -113,8 +113,16 @@
   const MOUSE_WHEEL_NAV_DEBOUNCE = 300;
   const MOUSE_WHEEL_NAV_THRESHOLD = 2;
   const TRACKPAD_SWIPE_THRESHOLD = 40;
-  const WHEEL_GESTURE_IDLE_MS = 220;
-  const WHEEL_REVERSE_MIN_MS = 250;
+  const WHEEL_GESTURE_IDLE_MS = 180;
+  const WHEEL_CONSUMED_MIN_MS = 220;
+  const WHEEL_CONSUMED_MIN_DECAY_FRAMES = 3;
+  const WHEEL_CONSUMED_MAX_MIN_DELTA = 4;
+  const WHEEL_NEW_IMPULSE_MIN_DELTA = 18;
+  const WHEEL_CONSUMED_ACCEL_MULTIPLIER = 3;
+  const WHEEL_CONSUMED_ACCEL_OFFSET = 12;
+  const WHEEL_REVERSE_MIN_MS = 180;
+  const WHEEL_VERTICAL_BREAKOUT_RATIO = 2;
+  const WHEEL_VERTICAL_BREAKOUT_DELTA = 6;
   const DELTA_THRESHOLD_MIN = 1;
   const DELTA_DIFF_THRESHOLD = 1;
   const DOM_DELTA_PIXEL = 0;
@@ -156,6 +164,8 @@
   const LS_KEY_NATURAL = 'spotlight-natural-scrolling';
   const ANNOUNCE_CLEAR_DELAY = 1000;
   const COMPLETION_ANNOUNCE_OFFSET = 200;
+  const FOCUSABLE_SELECTOR =
+    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
 
   // --- CSS Classes ---
   const CLASS_UI_HIDDEN = 'spot-ui-hidden';
@@ -181,11 +191,13 @@
 
   let __spotlight_config = { ...DEFAULT_CONFIG };
 
-  const getConfig = () => {
-    const raw =
-      __spotlight_config && typeof __spotlight_config === 'object'
-        ? __spotlight_config
-        : {};
+  const normalizeConfig = (rawConfig) => {
+    const raw = rawConfig && typeof rawConfig === 'object' ? rawConfig : {};
+    const parsedMax = Number(raw.maxDataUrlLength);
+    const maxDataUrlLength =
+      Number.isFinite(parsedMax) && parsedMax > 0
+        ? parsedMax
+        : DEFAULT_CONFIG.maxDataUrlLength;
     const allowList =
       Array.isArray(raw.allowedDataImageMimeTypes) &&
       raw.allowedDataImageMimeTypes.length > 0
@@ -194,13 +206,12 @@
     return {
       ...DEFAULT_CONFIG,
       ...raw,
-      maxDataUrlLength:
-        raw.maxDataUrlLength === undefined || raw.maxDataUrlLength === null
-          ? DEFAULT_CONFIG.maxDataUrlLength
-          : raw.maxDataUrlLength,
+      maxDataUrlLength,
       allowedDataImageMimeTypes: allowList,
     };
   };
+
+  const getConfig = () => normalizeConfig(__spotlight_config);
 
   const getAutoRootSelector = () => {
     const config = getConfig();
@@ -248,7 +259,7 @@
   const prefersReducedMotion = () =>
     Boolean(
       typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches,
     );
 
   // Evaluates cubic-bezier(BEZIER_X1, BEZIER_Y1, BEZIER_X2, BEZIER_Y2).
@@ -260,12 +271,10 @@
       return 1;
     }
     const cx = BEZIER_COEFF_THREE * BEZIER_X1;
-    const bx =
-      BEZIER_COEFF_THREE * (BEZIER_X2 - BEZIER_X1) - cx;
+    const bx = BEZIER_COEFF_THREE * (BEZIER_X2 - BEZIER_X1) - cx;
     const ax = 1 - cx - bx;
     const cy = BEZIER_COEFF_THREE * BEZIER_Y1;
-    const by =
-      BEZIER_COEFF_THREE * (BEZIER_Y2 - BEZIER_Y1) - cy;
+    const by = BEZIER_COEFF_THREE * (BEZIER_Y2 - BEZIER_Y1) - cy;
     const ay = 1 - cy - by;
 
     let t = x;
@@ -415,6 +424,52 @@
   ];
   const PATHS_CLOSE = ['M18 6l-12 12', 'M6 6l12 12'];
 
+  const focusWithoutScroll = (el) => {
+    if (!el || typeof el.focus !== 'function') {
+      return;
+    }
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+  };
+
+  const trapFocus = (ev, focusables, stopPropagation = false) => {
+    if (!focusables || !focusables.length) {
+      return;
+    }
+    const idx = focusables.indexOf(document.activeElement);
+    const nextIdx = ev.shiftKey
+      ? idx > 0
+        ? idx - 1
+        : focusables.length - 1
+      : idx >= 0
+        ? (idx + 1) % focusables.length
+        : 0;
+    ev.preventDefault();
+    if (stopPropagation) {
+      ev.stopPropagation();
+    }
+    focusables[nextIdx].focus();
+  };
+
+  const createTouchState = (touch, now, overrides = {}) => ({
+    mode: 'pending',
+    id: touch.identifier,
+    startX: touch.clientX,
+    startY: touch.clientY,
+    lastX: touch.clientX,
+    lastY: touch.clientY,
+    startedAt: now,
+    lastTime: now,
+    startTrackX: 0,
+    retakenFromPaging: false,
+    velocityY: 0,
+    velocitySamples: [],
+    ...overrides,
+  });
+
   const createEmptyCarouselState = () => ({
     active: false,
     anchorIndex: 0,
@@ -433,6 +488,9 @@
     accumX: 0,
     reverseAccumX: 0,
     consumedSign: 0,
+    lastAbsDeltaX: 0,
+    minAbsDeltaX: Infinity,
+    decayFrames: 0,
     consumedAt: 0,
     idleTimer: null,
   });
@@ -444,6 +502,7 @@
     #transitionRafId = null;
     #transitionToken = 0;
     #openAnimState = null;
+    #openUiFallbackTimer = null;
     #closeCleanupToken = 0;
     #pagingRafId = null;
     #pagingToken = 0;
@@ -454,7 +513,7 @@
     #uiHideDelay = UI_HIDE_DELAY;
     #wheelGesture = createEmptyWheelGesture();
     #wheelMode = null;
-    #lastCursorPos = { x: 0, y: 0 };
+    #lastCursorPos = null;
     #lastMouseWheelNav = 0;
     #trackpadSwipeToClose = false;
     #dragPointerId = null;
@@ -582,6 +641,7 @@
         this.#transitionRafId = null;
       }
       this.#openAnimState = null;
+      this.#openUiFallbackTimer = this.#clearTimer(this.#openUiFallbackTimer);
 
       this.#pagingToken += 1;
       if (this.#pagingRafId !== null) {
@@ -849,7 +909,7 @@
       if (
         this.#trackpadSwipeToClose ||
         this.#phase === PHASE.SWIPE_CLOSE ||
-        this.#wheelMode !== null ||
+        this.#wheelMode === 'swipe' ||
         this.#wheelGesture.state !== WHEEL_STATE.IDLE
       ) {
         return 'trackpad';
@@ -910,15 +970,15 @@
       if (eDeltaY === 0) {
         return Math.abs(eDeltaX) > 0;
       }
-      return this.#isVerticalTrackpadWheel(eDeltaY, wheelDelta);
+      return this.#isVerticalTrackpadWheel(eDeltaX, eDeltaY, wheelDelta);
     }
 
-    #isVerticalTrackpadWheel(deltaY, wheelDelta) {
+    #isVerticalTrackpadWheel(deltaX, deltaY, wheelDelta) {
       const absY = Math.abs(deltaY);
       const absWheelDelta = Math.abs(wheelDelta || 0);
       if (
         absY === MOUSE_WHEEL_DELTA_FIXED ||
-        absWheelDelta === MOUSE_WHEEL_WHEELDELTA_FIXED
+        (deltaX === 0 && absWheelDelta === MOUSE_WHEEL_WHEELDELTA_FIXED)
       ) {
         return false;
       }
@@ -1043,9 +1103,7 @@
           this.#calibrationKeydownHandler,
         );
         this.#calibrationFocusable = Array.from(
-          cal.querySelectorAll(
-            'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
-          ),
+          cal.querySelectorAll(FOCUSABLE_SELECTOR),
         ).filter((el) => !el.hasAttribute('disabled'));
         if (this.#calibrationFocusable.length) {
           this.#calibrationFocusable[0].focus();
@@ -1054,10 +1112,7 @@
     }
 
     #handleCalibrationWheel(e) {
-      if (
-        this.calibrationSource !== 'trackpad' ||
-        !this.#isTrackpadWheel(e)
-      ) {
+      if (this.calibrationSource !== 'trackpad' || !this.#isTrackpadWheel(e)) {
         return;
       }
       e.preventDefault();
@@ -1081,8 +1136,8 @@
     #isCalibrationStartupDelayActive() {
       return Boolean(
         this.calibrationStartTime &&
-          window.performance.now() - this.calibrationStartTime <
-            INPUT_DETECTION_DELAY,
+        window.performance.now() - this.calibrationStartTime <
+          INPUT_DETECTION_DELAY,
       );
     }
 
@@ -1179,19 +1234,7 @@
       if (ev.key !== 'Tab') {
         return;
       }
-      const focusables = this.#calibrationFocusable || [];
-      if (!focusables.length) {
-        return;
-      }
-      const activeIndex = focusables.indexOf(document.activeElement);
-      const nextIndex = ev.shiftKey
-        ? activeIndex > 0
-          ? activeIndex - 1
-          : focusables.length - 1
-        : (activeIndex + 1) % focusables.length;
-      ev.preventDefault();
-      ev.stopPropagation();
-      focusables[nextIndex].focus();
+      trapFocus(ev, this.#calibrationFocusable, true);
     }
 
     #closeCalibration() {
@@ -1618,6 +1661,24 @@
       this.#addManagedListener(window, 'keydown', (e) =>
         this.#handleKeydown(e),
       );
+      this.#addManagedListener(window, 'pointermove', (e) => {
+        if (
+          e.pointerType === 'mouse' &&
+          Number.isFinite(e.clientX) &&
+          Number.isFinite(e.clientY)
+        ) {
+          this.#lastCursorPos = { x: e.clientX, y: e.clientY };
+        }
+      });
+      this.#addManagedListener(window, 'pointerdown', (e) => {
+        if (
+          e.pointerType === 'mouse' &&
+          Number.isFinite(e.clientX) &&
+          Number.isFinite(e.clientY)
+        ) {
+          this.#lastCursorPos = { x: e.clientX, y: e.clientY };
+        }
+      });
       this.#addManagedListener(
         this.nodes.canvas,
         'wheel',
@@ -1713,7 +1774,10 @@
     }
 
     #handlePointerMove(e) {
-      if (this.#dragPointerId !== e.pointerId || this.#phase !== PHASE.PANNING) {
+      if (
+        this.#dragPointerId !== e.pointerId ||
+        this.#phase !== PHASE.PANNING
+      ) {
         return;
       }
       const dx = e.clientX - this.#dragLast.x;
@@ -1753,6 +1817,25 @@
       );
     }
 
+    #resolveGesturePoint(e) {
+      const hasCoords =
+        Number.isFinite(e.clientX) &&
+        Number.isFinite(e.clientY) &&
+        (e.clientX !== 0 || e.clientY !== 0);
+      if (hasCoords) {
+        this.#lastCursorPos = { x: e.clientX, y: e.clientY };
+        return this.#lastCursorPos;
+      }
+      if (this.#lastCursorPos) {
+        return this.#lastCursorPos;
+      }
+      const rect = this.#getCanvasRect();
+      return {
+        x: rect.left + rect.width * CENTER_OFFSET,
+        y: rect.top + rect.height * CENTER_OFFSET,
+      };
+    }
+
     #bindSafariGestureListeners() {
       // Strictly for macOS Safari trackpad pinch; ignore when touch contacts exist.
       const shouldIgnoreGesture = () =>
@@ -1773,7 +1856,10 @@
           if (this.#carousel.active) {
             this.#abortCarouselToAnchor();
           }
-          this.#gestureLastScale = 1;
+          this.#resolveGesturePoint(e);
+          const startScale = Number(e.scale);
+          this.#gestureLastScale =
+            Number.isFinite(startScale) && startScale > 0 ? startScale : 1;
           this.#isPinching = true;
           this.#setPhase(PHASE.PINCHING);
         },
@@ -1795,13 +1881,8 @@
           const delta = scaleVal / this.#gestureLastScale;
           this.#gestureLastScale = scaleVal;
           if (delta !== 1) {
-            const hasCoords =
-              Number.isFinite(e.clientX) &&
-              Number.isFinite(e.clientY) &&
-              (e.clientX !== 0 || e.clientY !== 0);
-            const cx = hasCoords ? e.clientX : this.#lastCursorPos.x;
-            const cy = hasCoords ? e.clientY : this.#lastCursorPos.y;
-            this.#zoomAtPoint(delta, cx, cy);
+            const point = this.#resolveGesturePoint(e);
+            this.#zoomAtPoint(delta, point.x, point.y);
           }
         },
         { passive: false },
@@ -1903,9 +1984,8 @@
       const ih = Math.max(1, intrinsicH || ch);
       const scaleW = cw / iw;
       const scaleH = ch / ih;
-      const fitScale = cw >= ch
-        ? Math.min(scaleW, scaleH, 1)
-        : Math.min(scaleW, scaleH);
+      const fitScale =
+        cw >= ch ? Math.min(scaleW, scaleH, 1) : Math.min(scaleW, scaleH);
       return {
         width: Math.max(1, iw * fitScale),
         height: Math.max(1, ih * fitScale),
@@ -2010,7 +2090,23 @@
       e.preventDefault();
       this.#bumpUiHideTimer();
 
-      if (this.#wheelGesture.state === WHEEL_STATE.CONSUMED && !e.ctrlKey) {
+      if (e.ctrlKey) {
+        this.#handleWheelZoom(e, true);
+        return;
+      }
+
+      if (this.#wheelGesture.state === WHEEL_STATE.CONSUMED) {
+        const verticalBreakout =
+          Math.abs(e.deltaY) >
+            Math.abs(e.deltaX) * WHEEL_VERTICAL_BREAKOUT_RATIO &&
+          Math.abs(e.deltaY) > WHEEL_VERTICAL_BREAKOUT_DELTA;
+        if (verticalBreakout) {
+          this.#resetWheelGesture();
+          this.#wheelMode = null;
+          this.#handleWheelZoom(e, true);
+          this.#scheduleWheelGestureIdle();
+          return;
+        }
         this.#scheduleWheelGestureIdle();
         if (e.deltaX !== 0) {
           this.#handleSwipeWheel(e.deltaX);
@@ -2034,6 +2130,9 @@
       g.accumX = 0;
       g.reverseAccumX = 0;
       g.consumedSign = 0;
+      g.lastAbsDeltaX = 0;
+      g.minAbsDeltaX = Infinity;
+      g.decayFrames = 0;
       g.consumedAt = 0;
     }
 
@@ -2045,22 +2144,38 @@
       }, WHEEL_GESTURE_IDLE_MS);
     }
 
-    #markWheelGestureConsumed(sign, now) {
+    #markWheelGestureConsumed(sign, absDx, now) {
       const g = this.#wheelGesture;
       g.state = WHEEL_STATE.CONSUMED;
       g.accumX = 0;
       g.reverseAccumX = 0;
       g.consumedSign = sign;
+      g.lastAbsDeltaX = absDx;
+      g.minAbsDeltaX = absDx;
+      g.decayFrames = 0;
       g.consumedAt = now;
     }
 
-    #triggerSwipeDirection(dx, now) {
-      this.#markWheelGestureConsumed(Math.sign(dx), now);
+    #triggerSwipeDirection(dx, absDx, now) {
+      this.#markWheelGestureConsumed(Math.sign(dx), absDx, now);
       this.#navigateByDirection(dx > 0 ? 1 : -1);
+    }
+
+    #isNewPhysicalWheelImpulse(g, absDx, elapsed) {
+      return (
+        elapsed >= WHEEL_CONSUMED_MIN_MS &&
+        g.decayFrames >= WHEEL_CONSUMED_MIN_DECAY_FRAMES &&
+        g.minAbsDeltaX <= WHEEL_CONSUMED_MAX_MIN_DELTA &&
+        absDx >= WHEEL_NEW_IMPULSE_MIN_DELTA &&
+        absDx >
+          g.minAbsDeltaX * WHEEL_CONSUMED_ACCEL_MULTIPLIER +
+            WHEEL_CONSUMED_ACCEL_OFFSET
+      );
     }
 
     #handleConsumedSwipeWheel(dx, now) {
       const g = this.#wheelGesture;
+      const absDx = Math.abs(dx);
       const sign = Math.sign(dx);
       const elapsed = now - g.consumedAt;
       if (
@@ -2070,11 +2185,20 @@
       ) {
         g.reverseAccumX += dx;
         if (Math.abs(g.reverseAccumX) >= TRACKPAD_SWIPE_THRESHOLD) {
-          this.#triggerSwipeDirection(dx, now);
+          this.#triggerSwipeDirection(dx, absDx, now);
         }
         return;
       }
       g.reverseAccumX = 0;
+      if (absDx < g.lastAbsDeltaX) {
+        g.decayFrames += 1;
+      }
+      g.minAbsDeltaX = Math.min(g.minAbsDeltaX, absDx);
+      if (this.#isNewPhysicalWheelImpulse(g, absDx, elapsed)) {
+        g.state = WHEEL_STATE.TRACKING;
+        g.accumX = dx;
+      }
+      g.lastAbsDeltaX = absDx;
     }
 
     #handleSwipeWheel(deltaX) {
@@ -2098,7 +2222,7 @@
       g.accumX += dx;
       if (Math.abs(g.accumX) >= TRACKPAD_SWIPE_THRESHOLD) {
         const navDir = g.accumX > 0 ? 1 : -1;
-        this.#markWheelGestureConsumed(Math.sign(dx), now);
+        this.#markWheelGestureConsumed(Math.sign(dx), Math.abs(dx), now);
         this.#navigateByDirection(navDir);
       }
     }
@@ -2120,14 +2244,9 @@
 
     #detectWheelMode(event) {
       if (event.ctrlKey) {
-        this.#wheelMode = 'zoom';
-        return this.#wheelMode;
+        return 'zoom';
       }
       if (this.#wheelMode) {
-        return this.#wheelMode;
-      }
-      if (this.#wheelGesture.state === WHEEL_STATE.CONSUMED) {
-        this.#wheelMode = 'swipe';
         return this.#wheelMode;
       }
       const absX = Math.abs(event.deltaX);
@@ -2135,20 +2254,15 @@
       if (absX < DELTA_THRESHOLD_MIN && absY < DELTA_THRESHOLD_MIN) {
         return 'zoom';
       }
-
       const horizontal =
         (absX > absY * WHEEL_RATIO_THRESHOLD &&
           absX - absY > DELTA_DIFF_THRESHOLD) ||
         (absY < WHEEL_Y_THRESHOLD && absX > WHEEL_Y_THRESHOLD);
-
       if (horizontal) {
         this.#wheelMode = 'swipe';
-      } else if (absY > absX) {
-        this.#wheelMode = 'zoom';
-      } else {
-        return 'zoom';
+        return 'swipe';
       }
-      return this.#wheelMode;
+      return 'zoom';
     }
 
     #handleWheelZoom(event, isTrackpad) {
@@ -2171,6 +2285,10 @@
 
     #handleTrackpadSwipeClose(event, deltaY) {
       if (this.#phase !== PHASE.SWIPE_CLOSE) {
+        if (this.#phase === PHASE.PAGING_SETTLE) {
+          this.#abortCarouselToAnchor();
+          this.#setPhase(PHASE.IDLE);
+        }
         if (
           this.#phase !== PHASE.IDLE ||
           Math.abs(deltaY) <= Math.abs(event.deltaX) ||
@@ -2337,7 +2455,11 @@
 
     #getCollectionItem(collectionIndex, itemIndex) {
       const collection = this.collections[collectionIndex];
-      if (!collection || itemIndex < 0 || itemIndex >= collection.items.length) {
+      if (
+        !collection ||
+        itemIndex < 0 ||
+        itemIndex >= collection.items.length
+      ) {
         return null;
       }
       return collection.items[itemIndex] || null;
@@ -2544,14 +2666,22 @@
         c.trackX = 0;
         c.velocityX = 0;
         c.targetOffsetSlots = 0;
-        this.#populateCarouselSlot(c.slots[SLOT_PREV], anchorIndex - 1, canvasRect);
+        this.#populateCarouselSlot(
+          c.slots[SLOT_PREV],
+          anchorIndex - 1,
+          canvasRect,
+        );
         this.#populateCarouselSlot(
           c.slots[SLOT_CURRENT],
           anchorIndex,
           canvasRect,
           currentSafeSrc,
         );
-        this.#populateCarouselSlot(c.slots[SLOT_NEXT], anchorIndex + 1, canvasRect);
+        this.#populateCarouselSlot(
+          c.slots[SLOT_NEXT],
+          anchorIndex + 1,
+          canvasRect,
+        );
         c.active = true;
       }
 
@@ -2682,10 +2812,18 @@
       const maxIndex = collection ? collection.items.length - 1 : 0;
       const half = c.step * PAGING_DOMINANT_RATIO;
       if (c.trackX <= -half && c.anchorIndex < maxIndex) {
-        return { slotIndex: SLOT_NEXT, offsetPx: c.step, itemIndex: c.anchorIndex + 1 };
+        return {
+          slotIndex: SLOT_NEXT,
+          offsetPx: c.step,
+          itemIndex: c.anchorIndex + 1,
+        };
       }
       if (c.trackX >= half && c.anchorIndex > 0) {
-        return { slotIndex: SLOT_PREV, offsetPx: -c.step, itemIndex: c.anchorIndex - 1 };
+        return {
+          slotIndex: SLOT_PREV,
+          offsetPx: -c.step,
+          itemIndex: c.anchorIndex - 1,
+        };
       }
       return { slotIndex: SLOT_CURRENT, offsetPx: 0, itemIndex: c.anchorIndex };
     }
@@ -2960,11 +3098,7 @@
       }
       const last = samples[samples.length - 1];
       let first = samples[0];
-      for (
-        let i = samples.length - PAGING_VELOCITY_MIN_SAMPLES;
-        i >= 0;
-        i--
-      ) {
+      for (let i = samples.length - PAGING_VELOCITY_MIN_SAMPLES; i >= 0; i--) {
         if (last.time - samples[i].time >= PAGING_VELOCITY_MIN_SAMPLE_MS) {
           first = samples[i];
           break;
@@ -3011,10 +3145,7 @@
       this.#touchState = {
         mode: 'pinch',
         id: null,
-        pinchDist: Math.hypot(
-          t2.clientX - t1.clientX,
-          t2.clientY - t1.clientY,
-        ),
+        pinchDist: Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY),
         midX: (t1.clientX + t2.clientX) * CENTER_OFFSET,
         midY: (t1.clientY + t2.clientY) * CENTER_OFFSET,
         velocitySamples: [],
@@ -3045,20 +3176,12 @@
       if (this.#phase === PHASE.PAGING_SETTLE) {
         this.#stopPagingSpring();
         this.#setPhase(PHASE.PAGING_DRAG);
-        this.#touchState = {
+        this.#touchState = createTouchState(touch, now, {
           mode: 'paging',
-          id: touch.identifier,
-          startX: touch.clientX,
-          startY: touch.clientY,
-          lastX: touch.clientX,
-          lastY: touch.clientY,
-          startedAt: now,
-          lastTime: now,
           startTrackX: this.#carousel.trackX,
           retakenFromPaging: true,
-          velocityY: 0,
           velocitySamples: [{ x: this.#carousel.trackX, time: now }],
-        };
+        });
         return;
       }
 
@@ -3066,20 +3189,7 @@
         this.#abortCarouselToAnchor();
       }
 
-      this.#touchState = {
-        mode: 'pending',
-        id: touch.identifier,
-        startX: touch.clientX,
-        startY: touch.clientY,
-        lastX: touch.clientX,
-        lastY: touch.clientY,
-        startedAt: now,
-        lastTime: now,
-        startTrackX: 0,
-        retakenFromPaging: false,
-        velocityY: 0,
-        velocitySamples: [],
-      };
+      this.#touchState = createTouchState(touch, now);
     }
 
     #arbitratePendingTouch(state, dx, dy) {
@@ -3298,11 +3408,10 @@
         this.state.scale = MIN_SCALE;
         this.state.translateX = 0;
         this.state.translateY = 0;
-        this.#startRenderLoop();
       } else {
         this.#constrainAndSync();
-        this.#startRenderLoop();
       }
+      this.#startRenderLoop();
       if (this.#phase === PHASE.PINCHING) {
         this.#setPhase(PHASE.IDLE);
       }
@@ -3311,26 +3420,20 @@
     #handlePinchDropToOneFinger(state, remaining) {
       this.#isPinching = false;
       if (this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON) {
-        const now = window.performance.now();
         this.#setPhase(PHASE.PANNING);
-        this.#touchState = {
-          mode: 'pan',
-          id: remaining.identifier,
-          startX: remaining.clientX,
-          startY: remaining.clientY,
-          lastX: remaining.clientX,
-          lastY: remaining.clientY,
-          startedAt: now,
-          lastTime: now,
-          startTrackX: 0,
-          retakenFromPaging: false,
-          velocityY: 0,
-          velocitySamples: [],
-        };
+        this.#touchState = createTouchState(
+          remaining,
+          window.performance.now(),
+          { mode: 'pan' },
+        );
         return;
       }
       this.#finishPinchOrBounceBack();
-      this.#touchState = { ...state, mode: 'ignored', id: remaining.identifier };
+      this.#touchState = {
+        ...state,
+        mode: 'ignored',
+        id: remaining.identifier,
+      };
     }
 
     #finishSwipeCloseTouch(state) {
@@ -3716,7 +3819,8 @@
 
     #isRectVisibleInViewport(rect) {
       const vw = window.innerWidth || document.documentElement.clientWidth || 0;
-      const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      const vh =
+        window.innerHeight || document.documentElement.clientHeight || 0;
       return (
         rect &&
         rect.width > 0 &&
@@ -3782,6 +3886,7 @@
       const finish = () => {
         this.#transitionRafId = null;
         this.#openAnimState = null;
+        this.#openUiFallbackTimer = this.#clearTimer(this.#openUiFallbackTimer);
         if (token !== this.#transitionToken || this.#phase !== PHASE.OPENING) {
           return;
         }
@@ -3893,8 +3998,16 @@
           geom: {
             dx: start.dx,
             dy: start.dy,
-            scaleX: lerp(start.scaleX, start.scaleX * CLOSE_FALLBACK_SCALE, eased),
-            scaleY: lerp(start.scaleY, start.scaleY * CLOSE_FALLBACK_SCALE, eased),
+            scaleX: lerp(
+              start.scaleX,
+              start.scaleX * CLOSE_FALLBACK_SCALE,
+              eased,
+            ),
+            scaleY: lerp(
+              start.scaleY,
+              start.scaleY * CLOSE_FALLBACK_SCALE,
+              eased,
+            ),
             clip: null,
             radiusPx: start.radiusPx,
           },
@@ -3967,7 +4080,11 @@
           eased,
           visible,
         );
-        this.#applySingleLayerFrame(frame.geom, frame.bgOpacity, frame.imgOpacity);
+        this.#applySingleLayerFrame(
+          frame.geom,
+          frame.bgOpacity,
+          frame.imgOpacity,
+        );
 
         if (t >= 1) {
           complete();
@@ -4029,6 +4146,7 @@
       this.state.collectionIndex = safeCollectionIndex;
       this.state.itemIndex = safeItemIndex;
       this.#activeThumbnail = item.el;
+      this.#hideUi();
       this.#setPhase(PHASE.OPENING);
 
       this.#showOverlay();
@@ -4047,15 +4165,15 @@
           return;
         }
         this.overlay.classList.add(CLASS_OPEN);
-        if (this.nodes && this.nodes.shell) {
-          try {
-            this.nodes.shell.focus({ preventScroll: true });
-          } catch {
-            this.nodes.shell.focus();
-          }
-        }
-        this.#addTimer(() => {
-          if (this.#phase === PHASE.IDLE && this.nodes.ui.classList.contains(CLASS_UI_HIDDEN)) {
+        focusWithoutScroll(this.nodes && this.nodes.shell);
+        this.#openUiFallbackTimer = this.#clearTimer(this.#openUiFallbackTimer);
+        this.#openUiFallbackTimer = this.#addTimer(() => {
+          this.#openUiFallbackTimer = null;
+          if (
+            this.#phase === PHASE.IDLE &&
+            this.nodes &&
+            this.nodes.ui.classList.contains(CLASS_UI_HIDDEN)
+          ) {
             this.#showUi();
           }
         }, SHARED_ELEMENT_TRANSITION_DURATION);
@@ -4148,13 +4266,7 @@
         this.#openThumbnailSnapshot = null;
       });
 
-      if (lastFocused && typeof lastFocused.focus === 'function') {
-        try {
-          lastFocused.focus({ preventScroll: true });
-        } catch {
-          lastFocused.focus();
-        }
-      }
+      focusWithoutScroll(lastFocused);
     }
 
     #blockInertialScrolling() {
@@ -4268,7 +4380,11 @@
       };
 
       img.src = safeSrc;
-      if (img.complete && img.naturalWidth > 0 && typeof img.onload === 'function') {
+      if (
+        img.complete &&
+        img.naturalWidth > 0 &&
+        typeof img.onload === 'function'
+      ) {
         img.onload();
       }
     }
@@ -4496,13 +4612,17 @@
 
       if (ty + dDy < 0) {
         dDy *=
-          Math.max(FRICTION_DAMPEN_MIN, Math.exp((ty + dDy) / FRICTION_EXP_SCALE)) *
-          FRICTION_MULTIPLIER;
+          Math.max(
+            FRICTION_DAMPEN_MIN,
+            Math.exp((ty + dDy) / FRICTION_EXP_SCALE),
+          ) * FRICTION_MULTIPLIER;
       } else if (ty + dDy > maxY) {
         const overflow = ty + dDy - maxY;
         dDy *=
-          Math.max(FRICTION_DAMPEN_MIN, Math.exp(-overflow / FRICTION_EXP_SCALE)) *
-          FRICTION_MULTIPLIER;
+          Math.max(
+            FRICTION_DAMPEN_MIN,
+            Math.exp(-overflow / FRICTION_EXP_SCALE),
+          ) * FRICTION_MULTIPLIER;
       }
       dDx *=
         Math.max(FRICTION_X_MIN, Math.exp(-Math.abs(tx + dDx) / maxX)) *
@@ -4538,13 +4658,10 @@
         this.#isPositiveFinite(factor) &&
         Number.isFinite(clientX) &&
         Number.isFinite(clientY);
-      const baseW = this.state.fittedWidth;
-      const baseH = this.state.fittedHeight;
-      const sScale = this.state.scale;
       const sizeValid =
-        this.#isPositiveFinite(baseW) &&
-        this.#isPositiveFinite(baseH) &&
-        this.#isPositiveFinite(sScale);
+        this.#isPositiveFinite(this.state.fittedWidth) &&
+        this.#isPositiveFinite(this.state.fittedHeight) &&
+        this.#isPositiveFinite(this.state.scale);
       if (!inputsValid || !sizeValid) {
         return null;
       }
@@ -4555,15 +4672,14 @@
       ) {
         return null;
       }
-      return { baseW, baseH, sScale, canvasRect };
+      return canvasRect;
     }
 
     #zoomAtPoint(factor, clientX, clientY) {
-      const metrics = this.#getValidZoomMetrics(factor, clientX, clientY);
-      if (!metrics) {
+      const canvasRect = this.#getValidZoomMetrics(factor, clientX, clientY);
+      if (!canvasRect) {
         return;
       }
-      const { canvasRect } = metrics;
       const centerX = canvasRect.left + canvasRect.width * CENTER_OFFSET;
       const centerY = canvasRect.top + canvasRect.height * CENTER_OFFSET;
       const prevScale = this.state.scale;
@@ -4631,9 +4747,7 @@
         this.#showUi();
       }
       const focusables = Array.from(
-        this.nodes.shell.querySelectorAll(
-          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
-        ),
+        this.nodes.shell.querySelectorAll(FOCUSABLE_SELECTOR),
       ).filter(
         (el) =>
           !el.hasAttribute('disabled') &&
@@ -4643,15 +4757,7 @@
         e.preventDefault();
         return;
       }
-      const idx = focusables.indexOf(document.activeElement);
-      let nextIdx = 0;
-      if (e.shiftKey) {
-        nextIdx = idx > 0 ? idx - 1 : focusables.length - 1;
-      } else {
-        nextIdx = idx >= 0 ? (idx + 1) % focusables.length : 0;
-      }
-      e.preventDefault();
-      focusables[nextIdx].focus();
+      trapFocus(e, focusables);
     }
 
     #shouldIgnoreKeydown(e) {
@@ -4868,8 +4974,7 @@
       #spot-transform { will-change:transform; touch-action:none; transform-origin:center center; cursor:default; }
       #spot-transform img { display:block; width:auto; height:auto; max-width:none; max-height:none; object-fit:contain; user-select:none; -webkit-user-drag:none; pointer-events:auto; }
       #spot-img { image-rendering:auto; }
-      .spot-nav { position:absolute; top:50%; transform:translateY(-50%); width:50px; height:50px; border-radius:50%; background:rgba(0,0,0,0.35); color:var(--spot-ui-fg); border:1px solid rgba(255,255,255,0.12); backdrop-filter:blur(0px); box-shadow:var(--spot-shadow); display:flex; align-items:center; justify-content:center; font-size:0; cursor:pointer; pointer-events:auto; opacity:1; transition:background var(--spot-anim), transform var(--spot-anim), opacity var(--spot-anim), backdrop-filter var(--spot-anim); z-index:2147483650; }
-      #spot-overlay.spot-open .spot-nav { backdrop-filter:blur(6px); }
+      .spot-nav { position:absolute; top:50%; transform:translateY(-50%); width:50px; height:50px; border-radius:50%; background:rgba(0,0,0,0.35); color:var(--spot-ui-fg); border:1px solid rgba(255,255,255,0.12); backdrop-filter:blur(6px); box-shadow:var(--spot-shadow); display:flex; align-items:center; justify-content:center; font-size:0; cursor:pointer; pointer-events:auto; opacity:1; transition:background var(--spot-anim), transform var(--spot-anim), opacity var(--spot-anim); z-index:2147483650; }
       .spot-nav svg { width:30px; height:30px; opacity:0.5; transition:opacity var(--spot-anim); }
       .spot-nav:hover { background: rgba(0,0,0,0.45); }
       .spot-nav:hover svg { opacity:1; }
@@ -4877,8 +4982,7 @@
       .spot-nav[data-dir="-1"] { left:22px; --nav-offset: -40px; }
       .spot-nav[data-dir="1"] { right:22px; --nav-offset: 40px; }
       #spot-ui { position:fixed; inset:0; pointer-events:none; display:flex; flex-direction:column; justify-content:space-between; gap:20px; z-index:2147483647; }
-      .spot-topbar, .spot-caption { pointer-events:auto; background:var(--spot-ui-bg); color:var(--spot-ui-fg); box-shadow:var(--spot-shadow); backdrop-filter:blur(0px); transition: backdrop-filter var(--spot-anim); }
-      #spot-overlay.spot-open .spot-topbar, #spot-overlay.spot-open .spot-caption { backdrop-filter:blur(18px); }
+      .spot-topbar, .spot-caption { pointer-events:auto; background:var(--spot-ui-bg); color:var(--spot-ui-fg); box-shadow:var(--spot-shadow); backdrop-filter:blur(18px); }
       .spot-topbar { display:flex; align-items:center; gap:18px; height:50px; }
       .spot-controls { margin-left:auto; display:flex; align-items:center; gap:10px; }
       .spot-controls svg { width:21px; height:21px; }
@@ -4956,7 +5060,11 @@
       }
 
       this.collections.forEach((collection) => {
-        if (collection && collection.container && collection.container.dataset) {
+        if (
+          collection &&
+          collection.container &&
+          collection.container.dataset
+        ) {
           delete collection.container.dataset.spotlightCollectionIndex;
         }
       });
@@ -5097,7 +5205,7 @@
     },
     set config(val) {
       if (val && typeof val === 'object') {
-        __spotlight_config = { ...DEFAULT_CONFIG, ...val };
+        __spotlight_config = normalizeConfig(val);
       }
     },
     get debug() {
