@@ -48,6 +48,7 @@
   const MIN_SCALE = 1;
   const MIN_PINCH_SCALE = 0.5;
   const ZOOM_IDLE_EPSILON = 0.02;
+  const ZOOM_EDGE_EPSILON = 2;
   const PERCENTAGE = 100;
   const CENTER_OFFSET = 0.5;
   const FLOAT_PRECISION = 4;
@@ -115,13 +116,12 @@
   const MOUSE_WHEEL_NAV_DEBOUNCE = 300;
   const MOUSE_WHEEL_NAV_THRESHOLD = 2;
   const TRACKPAD_SWIPE_THRESHOLD = 40;
-  const WHEEL_GESTURE_IDLE_MS = 180;
-  const WHEEL_CONSUMED_MIN_MS = 220;
-  const WHEEL_CONSUMED_MIN_DECAY_FRAMES = 3;
+  const WHEEL_GESTURE_IDLE_MS = 150;
+  const WHEEL_CONSUMED_MIN_MS = 200;
+  const WHEEL_CONSUMED_MIN_DECAY_FRAMES = 2;
   const WHEEL_CONSUMED_MAX_MIN_DELTA = 4;
-  const WHEEL_NEW_IMPULSE_MIN_DELTA = 18;
-  const WHEEL_CONSUMED_ACCEL_MULTIPLIER = 3;
-  const WHEEL_CONSUMED_ACCEL_OFFSET = 12;
+  const WHEEL_CONSUMED_ACCEL_MULTIPLIER = 2;
+  const WHEEL_CONSUMED_ACCEL_OFFSET = 6;
   const WHEEL_REVERSE_MIN_MS = 180;
   const WHEEL_VERTICAL_BREAKOUT_RATIO = 2;
   const WHEEL_VERTICAL_BREAKOUT_DELTA = 6;
@@ -467,6 +467,8 @@
     lastTime: now,
     startTrackX: 0,
     retakenFromPaging: false,
+    atLeftEdge: false,
+    atRightEdge: false,
     velocityY: 0,
     velocitySamples: [],
     ...overrides,
@@ -480,6 +482,7 @@
     targetOffsetSlots: 0,
     frameWidth: 0,
     step: 0,
+    outgoingZoom: null,
     slots: [],
     hideRafId: null,
     hideTimerId: null,
@@ -556,6 +559,13 @@
     #weakRefCleanupTimer = null;
     #currentSwipeRadius = 0;
     #currentSwipeBgOpacity = 1;
+    #swipeTargetRadius = SWIPE_THUMBNAIL_RADIUS_FALLBACK;
+    #lastZoomPct = -1;
+    #lastCursor = '';
+    #lastSwipeUiOpacity = '';
+    #lastSwipeBgOpacity = '';
+    #lastDividerClips = ['', '', ''];
+    #resizeRafId = null;
 
     constructor() {
       this.collections = [];
@@ -649,6 +659,10 @@
       if (this.#pagingRafId !== null) {
         cancelAnimationFrame(this.#pagingRafId);
         this.#pagingRafId = null;
+      }
+      if (this.#resizeRafId !== null) {
+        cancelAnimationFrame(this.#resizeRafId);
+        this.#resizeRafId = null;
       }
       this.#cancelCarouselHide();
     }
@@ -1665,6 +1679,7 @@
       );
       this.#addManagedListener(window, 'pointermove', (e) => {
         if (
+          this.#phase !== PHASE.CLOSED &&
           e.pointerType === 'mouse' &&
           Number.isFinite(e.clientX) &&
           Number.isFinite(e.clientY)
@@ -1703,7 +1718,15 @@
       this.#bindSafariGestureListeners();
 
       if (typeof ResizeObserver === 'function') {
-        this.#resizeObserver = new ResizeObserver(() => this.#handleResize());
+        this.#resizeObserver = new ResizeObserver(() => {
+          if (this.#resizeRafId !== null) {
+            return;
+          }
+          this.#resizeRafId = requestAnimationFrame(() => {
+            this.#resizeRafId = null;
+            this.#handleResize();
+          });
+        });
         this.#resizeObserver.observe(this.nodes.canvas);
       }
 
@@ -1908,8 +1931,7 @@
       if (!this.nodes || !this.nodes.canvas) {
         return;
       }
-      const rect = this.nodes.canvas.getBoundingClientRect();
-      this.#canvasRectCache = rect;
+      const rect = this.#getCanvasRect(true);
       if (
         this.#phase === PHASE.CLOSED ||
         this.#phase === PHASE.OPENING ||
@@ -1936,10 +1958,17 @@
       }
     }
 
-    #getCanvasRect() {
+    #isValidRect(rect) {
+      return Boolean(rect && rect.width > 0 && rect.height > 0);
+    }
+
+    #getCanvasRect(forceRefresh = false) {
+      if (!forceRefresh && this.#isValidRect(this.#canvasRectCache)) {
+        return this.#canvasRectCache;
+      }
       if (this.nodes && this.nodes.canvas) {
         const rect = this.nodes.canvas.getBoundingClientRect();
-        if (rect && rect.width > 0 && rect.height > 0) {
+        if (this.#isValidRect(rect)) {
           this.#canvasRectCache = rect;
           return rect;
         }
@@ -2032,7 +2061,7 @@
       if (!img) {
         return;
       }
-      const canvasRect = this.#getCanvasRect();
+      const canvasRect = this.#getCanvasRect(true);
       this.#recomputeFittedSizeForCurrentImage(canvasRect);
       this.state.baseScale = MIN_SCALE;
       this.state.scale = MIN_SCALE;
@@ -2168,7 +2197,6 @@
         elapsed >= WHEEL_CONSUMED_MIN_MS &&
         g.decayFrames >= WHEEL_CONSUMED_MIN_DECAY_FRAMES &&
         g.minAbsDeltaX <= WHEEL_CONSUMED_MAX_MIN_DELTA &&
-        absDx >= WHEEL_NEW_IMPULSE_MIN_DELTA &&
         absDx >
           g.minAbsDeltaX * WHEEL_CONSUMED_ACCEL_MULTIPLIER +
             WHEEL_CONSUMED_ACCEL_OFFSET
@@ -2596,6 +2624,8 @@
       this.#carousel.trackX = 0;
       this.#carousel.velocityX = 0;
       this.#carousel.targetOffsetSlots = 0;
+      this.#carousel.outgoingZoom = null;
+      this.#lastDividerClips = ['', '', ''];
       if (this.nodes && this.nodes.pagerLayer) {
         this.nodes.pagerLayer.style.display = 'none';
       }
@@ -2605,6 +2635,9 @@
       this.#carousel.slots.forEach((slot) => {
         if (slot && slot.frame) {
           slot.frame.style.clipPath = '';
+        }
+        if (slot && slot.img) {
+          slot.img.style.transform = '';
         }
       });
       if (this.nodes && this.nodes.transform) {
@@ -2635,6 +2668,7 @@
       slot.index = itemIndex;
       slot.img.onload = null;
       slot.img.onerror = null;
+      slot.img.style.transform = '';
 
       if (!safeSrc) {
         slot.img.removeAttribute('src');
@@ -2659,10 +2693,10 @@
       }
     }
 
-    #ensureCarouselOpen(anchorIndex) {
+    #ensureCarouselOpen(anchorIndex, outgoingZoom = null) {
       const c = this.#carousel;
       this.#cancelCarouselHide();
-      const canvasRect = this.#getCanvasRect();
+      const canvasRect = this.#getCanvasRect(true);
       this.#positionCarouselSlots(canvasRect);
 
       const currentSafeSrc = this.#getItemSafeSrc(
@@ -2678,6 +2712,9 @@
         c.trackX = 0;
         c.velocityX = 0;
         c.targetOffsetSlots = 0;
+        c.outgoingZoom = outgoingZoom
+          ? { ...outgoingZoom, itemIndex: anchorIndex }
+          : null;
         this.#populateCarouselSlot(
           c.slots[SLOT_PREV],
           anchorIndex - 1,
@@ -2694,6 +2731,10 @@
           anchorIndex + 1,
           canvasRect,
         );
+        if (outgoingZoom) {
+          c.slots[SLOT_CURRENT].img.style.transform =
+            `translate3d(${outgoingZoom.translateX}px, ${outgoingZoom.translateY}px, 0) scale(${outgoingZoom.scale})`;
+        }
         c.active = true;
       }
 
@@ -2713,6 +2754,17 @@
       return true;
     }
 
+    #setDividerClips(prevClip, curClip, nextClip) {
+      const c = this.#carousel;
+      const next = [prevClip, curClip, nextClip];
+      for (let i = 0; i < next.length; i++) {
+        if (this.#lastDividerClips[i] !== next[i]) {
+          this.#lastDividerClips[i] = next[i];
+          c.slots[i].frame.style.clipPath = next[i];
+        }
+      }
+    }
+
     #applyCarouselDividerClip() {
       const c = this.#carousel;
       if (!c.slots.length || c.frameWidth <= 0) {
@@ -2720,9 +2772,6 @@
       }
       const collection = this.collections[this.state.collectionIndex];
       const maxIndex = collection ? collection.items.length - 1 : 0;
-      const prevFrame = c.slots[SLOT_PREV].frame;
-      const curFrame = c.slots[SLOT_CURRENT].frame;
-      const nextFrame = c.slots[SLOT_NEXT].frame;
 
       // Telegram-style overlapping bar: divider sweeps across both adjacent edges.
       if (c.trackX < 0 && c.anchorIndex < maxIndex) {
@@ -2731,9 +2780,11 @@
         const nextLeft = ((1 - p) * PAGING_SPACER_WIDTH).toFixed(
           FLOAT_PRECISION,
         );
-        prevFrame.style.clipPath = '';
-        curFrame.style.clipPath = `inset(0px ${curRight}px 0px 0px)`;
-        nextFrame.style.clipPath = `inset(0px 0px 0px ${nextLeft}px)`;
+        this.#setDividerClips(
+          '',
+          `inset(0px ${curRight}px 0px 0px)`,
+          `inset(0px 0px 0px ${nextLeft}px)`,
+        );
         return;
       }
       if (c.trackX > 0 && c.anchorIndex > 0) {
@@ -2742,14 +2793,14 @@
           FLOAT_PRECISION,
         );
         const curLeft = (q * PAGING_SPACER_WIDTH).toFixed(FLOAT_PRECISION);
-        prevFrame.style.clipPath = `inset(0px ${prevRight}px 0px 0px)`;
-        curFrame.style.clipPath = `inset(0px 0px 0px ${curLeft}px)`;
-        nextFrame.style.clipPath = '';
+        this.#setDividerClips(
+          `inset(0px ${prevRight}px 0px 0px)`,
+          `inset(0px 0px 0px ${curLeft}px)`,
+          '',
+        );
         return;
       }
-      prevFrame.style.clipPath = '';
-      curFrame.style.clipPath = '';
-      nextFrame.style.clipPath = '';
+      this.#setDividerClips('', '', '');
     }
 
     #applyCarouselTrackTransform() {
@@ -2845,16 +2896,30 @@
       if (!c.active) {
         return;
       }
-      this.#pagingToken += 1;
-      if (this.#pagingRafId !== null) {
-        cancelAnimationFrame(this.#pagingRafId);
-        this.#pagingRafId = null;
-      }
+      this.#stopPagingSpring();
       const dominant = this.#getDominantCarouselSlot();
       const targetIndex = dominant.itemIndex;
+      const preservedZoom =
+        c.outgoingZoom && c.outgoingZoom.itemIndex === targetIndex
+          ? c.outgoingZoom
+          : null;
       this.#syncMainImageToIndex(targetIndex);
       this.#hidePagerLayerNow();
-      this.#resetZoomImmediate();
+      if (preservedZoom) {
+        this.#restoreZoomState(preservedZoom);
+      } else {
+        this.#resetZoomImmediate();
+      }
+    }
+
+    #restoreZoomState(zoom) {
+      this.state.scale = zoom.scale;
+      this.state.translateX = zoom.translateX;
+      this.state.translateY = zoom.translateY;
+      this.renderState.scale = zoom.scale;
+      this.renderState.translateX = zoom.translateX;
+      this.renderState.translateY = zoom.translateY;
+      this.#applyTransform({ immediate: true });
     }
 
     #syncMainImageToIndex(itemIndex) {
@@ -2898,6 +2963,7 @@
         cancelAnimationFrame(this.#pagingRafId);
         this.#pagingRafId = null;
       }
+      this.#cancelCarouselHide();
     }
 
     #startPagingSpring() {
@@ -2965,6 +3031,11 @@
       this.#pagingRafId = requestAnimationFrame(step);
     }
 
+    #getPreservedZoomForIndex(itemIndex) {
+      const zoom = this.#carousel.outgoingZoom;
+      return zoom && zoom.itemIndex === itemIndex ? zoom : null;
+    }
+
     #finalizeCarouselSettle(token) {
       this.#pagingRafId = null;
       const c = this.#carousel;
@@ -2980,6 +3051,7 @@
         0,
         collection.items.length - 1,
       );
+      const preservedZoom = this.#getPreservedZoomForIndex(finalIndex);
       const item = collection.items[finalIndex];
       this.state.itemIndex = finalIndex;
       if (item && item.el) {
@@ -2993,11 +3065,26 @@
 
       if (!safeSrc || !this.nodes || !this.nodes.imgNode) {
         this.#hidePagerLayerNow();
+        if (preservedZoom) {
+          this.#restoreZoomState(preservedZoom);
+        }
         return;
       }
+      this.#swapMainImageOnSettle(safeSrc, token, preservedZoom);
+    }
 
+    #swapMainImageOnSettle(safeSrc, token, preservedZoom) {
+      const c = this.#carousel;
       const mainImg = this.nodes.imgNode;
       let done = false;
+      const applySettledTransform = () => {
+        this.#fitImageToViewport();
+        if (preservedZoom) {
+          this.#restoreZoomState(preservedZoom);
+        } else {
+          this.#applyTransform({ immediate: true });
+        }
+      };
       const revealMain = (loaded) => {
         if (done || token !== this.#pagingToken || !this.nodes) {
           return;
@@ -3005,15 +3092,13 @@
         done = true;
         this.#cancelCarouselHide();
         if (loaded || (mainImg.complete && mainImg.naturalWidth > 0)) {
-          this.#fitImageToViewport();
-          this.#applyTransform({ immediate: true });
+          applySettledTransform();
         } else {
           // Keep refit hooked if fallback fired before slow image finished loading.
           mainImg.onload = () => {
             mainImg.onload = null;
             if (token === this.#pagingToken && this.#phase === PHASE.IDLE) {
-              this.#fitImageToViewport();
-              this.#applyTransform({ immediate: true });
+              applySettledTransform();
             }
           };
         }
@@ -3072,6 +3157,12 @@
       if (nextOffset > 1 || nextOffset < -1) {
         const shiftDir = nextOffset > 1 ? 1 : -1;
         if (this.#shiftCarousel(shiftDir)) {
+          // Clamp trackX within one frame so rapid repeats never fly through blank void.
+          if (Math.abs(c.trackX) > c.step) {
+            c.trackX = Math.sign(c.trackX) * c.step;
+            c.velocityX = 0;
+            this.#applyCarouselTrackTransform();
+          }
           c.targetOffsetSlots = desiredTarget - c.anchorIndex;
         }
       } else {
@@ -3192,17 +3283,35 @@
       };
     }
 
+    #getTouchEdgeFlags() {
+      const isZoomed = this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON;
+      if (!isZoomed) {
+        return { atLeftEdge: false, atRightEdge: false };
+      }
+      const canvasRect = this.#getCanvasRect();
+      const limitX = Math.max(
+        0,
+        (this.state.fittedWidth * this.state.scale - canvasRect.width) *
+          CENTER_OFFSET,
+      );
+      return {
+        atLeftEdge:
+          limitX <= ZOOM_EDGE_EPSILON ||
+          this.state.translateX >= limitX - ZOOM_EDGE_EPSILON,
+        atRightEdge:
+          limitX <= ZOOM_EDGE_EPSILON ||
+          this.state.translateX <= -limitX + ZOOM_EDGE_EPSILON,
+      };
+    }
+
     #handleTouchStart(e) {
       this.#activeTouchCount = e.touches ? e.touches.length : 0;
       if (
-        this.#phase === PHASE.CLOSED ||
-        this.#phase === PHASE.CLOSING ||
-        this.#phase === PHASE.OPENING ||
-        this.calibrationActive
+        !this.#canZoomNow() ||
+        this.calibrationActive ||
+        !e.touches ||
+        !e.touches.length
       ) {
-        return;
-      }
-      if (!e.touches || e.touches.length === 0) {
         return;
       }
       if (e.touches.length >= TWO_FINGERS) {
@@ -3212,7 +3321,6 @@
 
       const touch = e.touches[0];
       const now = window.performance.now();
-
       if (this.#phase === PHASE.PAGING_SETTLE) {
         this.#stopPagingSpring();
         this.#setPhase(PHASE.PAGING_DRAG);
@@ -3224,12 +3332,43 @@
         });
         return;
       }
-
       if (this.#phase === PHASE.IDLE && this.#carousel.active) {
         this.#abortCarouselToAnchor();
       }
+      this.#touchState = createTouchState(
+        touch,
+        now,
+        this.#getTouchEdgeFlags(),
+      );
+    }
 
-      this.#touchState = createTouchState(touch, now);
+    #tryStartEdgePaging(state, dx, dy) {
+      const absDx = Math.abs(dx);
+      const absDy = Math.abs(dy);
+      if (absDx < absDy * TOUCH_PAGING_HORIZONTAL_INTENT_RATIO) {
+        return false;
+      }
+      const collection = this.collections[this.state.collectionIndex];
+      const maxIndex = collection ? collection.items.length - 1 : 0;
+      const canNext =
+        dx < 0 && state.atRightEdge && this.state.itemIndex < maxIndex;
+      const canPrev = dx > 0 && state.atLeftEdge && this.state.itemIndex > 0;
+      if (!canNext && !canPrev) {
+        return false;
+      }
+      const outgoingZoom = {
+        scale: this.state.scale,
+        translateX: this.state.translateX,
+        translateY: this.state.translateY,
+      };
+      if (!this.#ensureCarouselOpen(this.state.itemIndex, outgoingZoom)) {
+        return false;
+      }
+      state.mode = 'paging';
+      state.startTrackX = this.#carousel.trackX;
+      state.velocitySamples = [{ x: 0, time: state.startedAt }];
+      this.#setPhase(PHASE.PAGING_DRAG);
+      return true;
     }
 
     #arbitratePendingTouch(state, dx, dy) {
@@ -3238,6 +3377,9 @@
       }
       const isZoomed = this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON;
       if (isZoomed) {
+        if (this.#tryStartEdgePaging(state, dx, dy)) {
+          return true;
+        }
         state.mode = 'pan';
         this.#setPhase(PHASE.PANNING);
         return true;
@@ -3257,7 +3399,7 @@
         }
         state.mode = 'paging';
         state.startTrackX = this.#carousel.trackX;
-        state.velocitySamples = [];
+        state.velocitySamples = [{ x: 0, time: state.startedAt }];
         this.#setPhase(PHASE.PAGING_DRAG);
         return true;
       }
@@ -3604,6 +3746,19 @@
         this.#activeThumbnail.style.visibility = '';
       }
       this.#activeThumbnail = element;
+      this.#swipeTargetRadius = this.#readThumbnailRadius(element);
+    }
+
+    #readThumbnailRadius(element) {
+      if (!element) {
+        return SWIPE_THUMBNAIL_RADIUS_FALLBACK;
+      }
+      const raw = Number.parseFloat(
+        window.getComputedStyle(element).borderRadius,
+      );
+      return Number.isFinite(raw) && raw > 0
+        ? raw
+        : SWIPE_THUMBNAIL_RADIUS_FALLBACK;
     }
 
     #updateCaption(text) {
@@ -4112,7 +4267,11 @@
             : null;
         const visible = this.#isRectVisibleInViewport(rect);
         const targetGeom = visible
-          ? this.#resolveThumbGeometry(rect, this.#getCanvasRect(), snapshot)
+          ? this.#resolveThumbGeometry(
+              rect,
+              this.#getCanvasRect(true),
+              snapshot,
+            )
           : null;
         const frame = this.#interpolateCloseFrame(
           start,
@@ -4531,13 +4690,19 @@
         rs.scale > MIN_SCALE + ZOOM_IDLE_EPSILON ||
         Math.abs(rs.translateX) > 1 ||
         Math.abs(rs.translateY) > 1;
-      this.nodes.imgNode.style.cursor = zoomed ? 'grab' : 'default';
+      const nextCursor = zoomed ? 'grab' : 'default';
+      if (nextCursor !== this.#lastCursor) {
+        this.#lastCursor = nextCursor;
+        this.nodes.imgNode.style.cursor = nextCursor;
+      }
     }
 
     #clearSwipeAnimationEffects() {
       this.#resetNodeOpacities();
       this.#currentSwipeRadius = 0;
       this.#currentSwipeBgOpacity = 1;
+      this.#lastSwipeUiOpacity = '';
+      this.#lastSwipeBgOpacity = '';
       if (this.nodes && this.nodes.imgNode) {
         this.nodes.imgNode.style.borderRadius = '';
       }
@@ -4560,17 +4725,22 @@
         1,
         absY / (SWIPE_CLOSE_DIVISOR / SWIPE_CLOSE_UI_PROGRESS_RATIO),
       );
-      const uiOpacity = Math.max(0, 1 - uiProgress);
+      const uiOpacityStr = String(Math.max(0, 1 - uiProgress));
       const bgOpacity = Math.max(0, 1 - bgProgress);
+      const bgOpacityStr = String(bgOpacity);
       this.#currentSwipeBgOpacity = bgOpacity;
 
-      (this.#fadeableNodesCache || []).forEach((node) => {
-        if (node && node !== this.nodes.bg) {
-          node.style.opacity = String(uiOpacity);
-        }
-      });
-      if (this.nodes.bg) {
-        this.nodes.bg.style.opacity = String(bgOpacity);
+      if (uiOpacityStr !== this.#lastSwipeUiOpacity) {
+        this.#lastSwipeUiOpacity = uiOpacityStr;
+        (this.#fadeableNodesCache || []).forEach((node) => {
+          if (node && node !== this.nodes.bg) {
+            node.style.opacity = uiOpacityStr;
+          }
+        });
+      }
+      if (this.nodes.bg && bgOpacityStr !== this.#lastSwipeBgOpacity) {
+        this.#lastSwipeBgOpacity = bgOpacityStr;
+        this.nodes.bg.style.opacity = bgOpacityStr;
       }
 
       const maxScaleRed =
@@ -4579,20 +4749,7 @@
       const effectiveScale = this.renderState.scale * scaleOffset;
       this.nodes.transform.style.transform = `translate3d(${this.renderState.translateX}px, ${this.renderState.translateY}px, 0) scale(${effectiveScale})`;
 
-      let targetRadius = SWIPE_THUMBNAIL_RADIUS_FALLBACK;
-      const item = this.#getCollectionItem(
-        this.state.collectionIndex,
-        this.state.itemIndex,
-      );
-      if (item && item.el) {
-        const rawRadius = Number.parseFloat(
-          window.getComputedStyle(item.el).borderRadius,
-        );
-        if (Number.isFinite(rawRadius) && rawRadius > 0) {
-          targetRadius = rawRadius;
-        }
-      }
-      this.#currentSwipeRadius = targetRadius * bgProgress;
+      this.#currentSwipeRadius = this.#swipeTargetRadius * bgProgress;
       if (this.nodes.imgNode) {
         const safeScale = Math.max(SCALE_EPSILON, effectiveScale);
         this.nodes.imgNode.style.borderRadius = `${(this.#currentSwipeRadius / safeScale).toFixed(FLOAT_PRECISION)}px`;
@@ -4616,8 +4773,11 @@
       }
       const safeScale = Number.isFinite(scale) && scale > 0 ? scale : MIN_SCALE;
       const pct = Math.round(safeScale * PERCENTAGE);
-      this.nodes.zoomDisplay.textContent = `${pct}%`;
-      this.nodes.zoomDisplay.title = `Reset zoom (${pct}%)`;
+      if (pct !== this.#lastZoomPct) {
+        this.#lastZoomPct = pct;
+        this.nodes.zoomDisplay.textContent = `${pct}%`;
+        this.nodes.zoomDisplay.title = `Reset zoom (${pct}%)`;
+      }
     }
 
     #canZoomNow() {
@@ -4696,8 +4856,10 @@
       const currentH = this.state.fittedHeight * this.state.scale;
       const limitX = Math.max(0, (currentW - cw) * CENTER_OFFSET);
       const limitY = Math.max(0, (currentH - ch) * CENTER_OFFSET);
-      this.state.translateX = clamp(this.state.translateX, -limitX, limitX);
-      this.state.translateY = clamp(this.state.translateY, -limitY, limitY);
+      this.state.translateX =
+        clamp(this.state.translateX, -limitX, limitX) || 0;
+      this.state.translateY =
+        clamp(this.state.translateY, -limitY, limitY) || 0;
     }
 
     #isPositiveFinite(value) {
@@ -4724,6 +4886,27 @@
         return null;
       }
       return canvasRect;
+    }
+
+    #constrainForActiveZoom() {
+      const canvasRect = this.#getCanvasRect();
+      const cw = canvasRect.width;
+      const ch = canvasRect.height;
+      const currentW = this.state.fittedWidth * this.state.scale;
+      const currentH = this.state.fittedHeight * this.state.scale;
+      const overflowX = Math.max(0, (currentW - cw) * CENTER_OFFSET);
+      const overflowY = Math.max(0, (currentH - ch) * CENTER_OFFSET);
+      // Keep zoomed anchor locked even while image is still narrower/shorter than viewport.
+      const limitX = Math.max(
+        overflowX,
+        Math.min(cw * CENTER_OFFSET, currentW * CENTER_OFFSET),
+      );
+      const limitY = Math.max(
+        overflowY,
+        Math.min(ch * CENTER_OFFSET, currentH * CENTER_OFFSET),
+      );
+      this.state.translateX = clamp(this.state.translateX, -limitX, limitX);
+      this.state.translateY = clamp(this.state.translateY, -limitY, limitY);
     }
 
     #zoomAtPoint(factor, clientX, clientY) {
@@ -4754,7 +4937,11 @@
       this.state.scale = newScale;
       this.state.translateX = targetTx;
       this.state.translateY = targetTy;
-      this.#constrainAndSync();
+      if (this.#phase === PHASE.PINCHING || factor > 1) {
+        this.#constrainForActiveZoom();
+      } else {
+        this.#constrainAndSync();
+      }
 
       if (this.#phase === PHASE.PINCHING) {
         this.renderState.scale = this.state.scale;
@@ -5034,6 +5221,7 @@
       .spot-nav[data-dir="1"] { right:22px; --nav-offset: 40px; }
       #spot-ui { position:fixed; inset:0; pointer-events:none; display:flex; flex-direction:column; justify-content:space-between; gap:20px; z-index:2147483647; }
       .spot-topbar, .spot-caption { pointer-events:auto; background:var(--spot-ui-bg); color:var(--spot-ui-fg); box-shadow:var(--spot-shadow); backdrop-filter:blur(18px); }
+      #spot-ui.spot-ui-hidden .spot-topbar, #spot-ui.spot-ui-hidden .spot-caption { backdrop-filter:none; }
       .spot-topbar { display:flex; align-items:center; gap:18px; height:50px; }
       .spot-controls { margin-left:auto; display:flex; align-items:center; gap:10px; }
       .spot-controls svg { width:21px; height:21px; }
@@ -5044,7 +5232,7 @@
       .spot-btn:active { transform:none; }
       #spot-caption { padding:14px 18px; font-size:21px; line-height:1.45; color:var(--spot-muted); }
       #spot-caption.spot-caption-empty { opacity:0; pointer-events:none; }
-      #spot-overlay.spot-nav-hidden .spot-nav { opacity:0; pointer-events:none; transform:translateY(-50%) translateX(var(--nav-offset)); }
+      #spot-overlay.spot-nav-hidden .spot-nav { opacity:0; pointer-events:none; backdrop-filter:none; transform:translateY(-50%) translateX(var(--nav-offset)); }
       #spot-ui .spot-topbar, #spot-ui .spot-caption { transition:opacity var(--spot-anim), transform var(--spot-anim); will-change:opacity, transform; }
       #spot-ui.spot-ui-hidden .spot-topbar { opacity:0; transform:translateY(var(--spot-topbar-hide-y)); pointer-events:none; }
       #spot-ui.spot-ui-hidden .spot-caption { opacity:0; transform:translateY(var(--spot-caption-hide-y)); pointer-events:none; }

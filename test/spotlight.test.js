@@ -611,7 +611,7 @@ describe('Spotlight JS', () => {
     env.win._advance(900);
     assert.equal(S.instance.state.itemIndex, 1);
 
-    // A distinct second swipe after momentum decayed below 4px advances cleanly.
+    // A distinct normal second swipe (10-16px peak) during 1px tail advances cleanly.
     const secondGesture = [
       [20, 0, 0],
       [25, 0, 0],
@@ -628,8 +628,9 @@ describe('Spotlight JS', () => {
       [1, 0, 0],
       [1, 0, 0],
       [1, 0, 0],
-      [22, 0, 0],
-      [24, 0, 0],
+      [10, 0, 0],
+      [14, 0, 0],
+      [16, 0, 0],
     ];
     for (const [dx, dy, wd] of secondGesture) {
       env.win._advance(20);
@@ -680,8 +681,23 @@ describe('Spotlight JS', () => {
     );
     assert.equal(nodes.counter.textContent, '3 / 5');
     assert.equal(nodes.ui.className, hiddenClass);
+    env.win._flush(1, 16);
+    env.win._dispatch(
+      'keydown',
+      env.makeEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight' }),
+    );
+    env.win._flush(1, 16);
+    env.win._dispatch(
+      'keydown',
+      env.makeEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight' }),
+    );
+    assert.equal(nodes.counter.textContent, '5 / 5');
+    const trackMatch = nodes.pagerTrack.style.transform.match(
+      /translate3d\(([-\d.]+)px/,
+    );
+    assert.ok(trackMatch && Math.abs(parseFloat(trackMatch[1])) <= 1000);
     env.win._advance(900);
-    assert.equal(S.instance.state.itemIndex, 2);
+    assert.equal(S.instance.state.itemIndex, 4);
 
     assert.equal(nodes.shell.getAttribute('tabindex'), '-1');
     env.win._dispatch(
@@ -715,6 +731,28 @@ describe('Spotlight JS', () => {
       300 * (1 - expectedScale),
     );
     assert.ok(Math.abs(S.instance.state.translateX - expectedTx) < 0.5);
+
+    // Pinch-zoom keeps Y anchored even when image height is still shorter than viewport.
+    S.instance.close();
+    env.win._advance(700);
+    S.open(0, 0);
+    env.win._flush(40, 20);
+    canvas.dispatchEvent(
+      env.makeEvent('gesturestart', { scale: 1, clientX: 800, clientY: 600 }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('gesturechange', {
+        scale: 1.2,
+        clientX: 800,
+        clientY: 600,
+      }),
+    );
+    // 1000x500 at 1.2x => 600px tall (< 800px canvas); Y must still anchor at -40px!
+    assert.ok(Math.abs(S.instance.state.translateY - -40) < 0.5);
+    assert.ok(Math.abs(S.instance.state.translateX - -60) < 0.5);
+    canvas.dispatchEvent(env.makeEvent('gestureend', { scale: 1.2 }));
+    // After release, image softly settles back to viewport bounds (translateY -> 0).
+    assert.equal(S.instance.state.translateY, 0);
 
     // Large positive deltaY (notched mouse ctrl+wheel down) must zoom out safely, never fail.
     const zoomedScale = S.instance.state.scale;
@@ -1001,7 +1039,108 @@ describe('Spotlight JS', () => {
       bottom: 800,
     };
     env.win.ResizeObserver.instances.at(-1).trigger();
+    env.win._flush(1, 16);
     assert.equal(S.instance.state.fittedWidth, 600);
     assert.equal(S.instance.state.scale, activeScale);
+  });
+
+  it('pages from zoomed edge on a new swipe and preserves zoom on cancel', () => {
+    const env = createMockEnv({ width: 390, height: 844, mac: false });
+    env.addGallery();
+    const { S, nodes, canvas } = openViewer(env, SRC_CODE, 0, 390, 844);
+
+    // Zoom to 2x (fittedWidth=390 => currentW=780, limitX=195) and pan to center (tx=0).
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [
+          { identifier: 1, clientX: 145, clientY: 422 },
+          { identifier: 2, clientX: 245, clientY: 422 },
+        ],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [
+          { identifier: 1, clientX: 95, clientY: 422 },
+          { identifier: 2, clientX: 295, clientY: 422 },
+        ],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 1 }, { identifier: 2 }],
+      }),
+    );
+    env.win._advance(400);
+    assert.equal(S.instance.state.scale, 2);
+
+    // Starting swipe from center pans toward edge without opening pager.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 3, clientX: 350, clientY: 422 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 3, clientX: 50, clientY: 422 }],
+      }),
+    );
+    assert.equal(nodes.pagerLayer.style.display, 'none');
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 3, clientX: 50, clientY: 422 }],
+      }),
+    );
+    env.win._advance(400);
+    assert.equal(S.instance.state.translateX, -195);
+
+    // New swipe left while already at right edge opens pager and cancels back with zoom intact.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 4, clientX: 300, clientY: 422 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 4, clientX: 250, clientY: 422 }],
+      }),
+    );
+    assert.equal(nodes.pagerLayer.style.display, 'block');
+    canvas.dispatchEvent(
+      env.makeEvent('touchcancel', {
+        touches: [],
+        changedTouches: [{ identifier: 4 }],
+      }),
+    );
+    env.win._advance(800);
+    assert.equal(S.instance.state.itemIndex, 0);
+    assert.equal(S.instance.state.scale, 2);
+    assert.equal(S.instance.state.translateX, -195);
+
+    // New swipe left with strong flick switches to next image at 100%.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 5, clientX: 300, clientY: 422 }],
+      }),
+    );
+    env.win._advance(20);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 5, clientX: 240, clientY: 422 }],
+      }),
+    );
+    env.win._advance(20);
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 5, clientX: 240, clientY: 422 }],
+      }),
+    );
+    env.win._advance(800);
+    assert.equal(S.instance.state.itemIndex, 1);
+    assert.equal(S.instance.state.scale, 1);
+    assert.equal(S.instance.state.translateX, 0);
   });
 });
