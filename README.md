@@ -152,13 +152,13 @@ To contribute or build Spotlight from source:
      npm run build:safe:no-auto-init
      ```
 
-     These scripts set the build-time flag that removes the global auto-init block from the generated bundle so consumers can opt-in to `Spotlight.initAuto()` programmatically. (Directly passing unknown CLI flags to `vite` may be rejected by the Vite CLI.)
+     These scripts set the build-time flag that removes the global auto-init block from the generated bundle so consumers can opt-in to `Spotlight.init()` programmatically. (Directly passing unknown CLI flags to `vite` may be rejected by the Vite CLI.)
 
 ## Programmatic API
 
-> **Note:** The programmatic API is available only in the **safe build**.
+> **Note:** The programmatic API (`window.Spotlight`) is available in both the default optimized build and the safe build.
 >
-> The standard `npm run build` command uses aggressive minification that renames classes and symbols, making the API inaccessible. To use the API, build the project with `npm run build:safe`.
+> The default `npm run build` renames internal CSS classes, IDs, and custom properties with the `spot-` prefix, while keeping public `window.Spotlight` methods intact. Use `npm run build:safe` if you want to preserve original class names and IDs to avoid conflicts with host styles.
 
 ### Static Methods
 
