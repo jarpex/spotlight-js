@@ -21,7 +21,8 @@ module.exports = defineConfig({
         sequences: true,
         drop_console: true,
         drop_debugger: true,
-        booleans_as_integers: true,
+        // Keep WebIDL options like willReadFrequently as booleans for Chrome.
+        booleans_as_integers: false,
       },
       mangle: {
         properties: { regex: /^_/ },

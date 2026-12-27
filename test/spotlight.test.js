@@ -1048,9 +1048,15 @@ describe('Spotlight JS', () => {
       execSync('npm run build', { cwd: ROOT_DIR, stdio: 'ignore' });
     }
 
+    const distCode = fs.readFileSync(DIST_FILE, 'utf8');
+    assert.equal(
+      /willReadFrequently\s*:\s*[01]\b/.test(distCode),
+      false,
+      'built bundle must keep willReadFrequently as a boolean',
+    );
     const distEnv = createMockEnv();
     distEnv.addGallery();
-    vm.runInContext(fs.readFileSync(DIST_FILE, 'utf8'), distEnv.ctx);
+    vm.runInContext(distCode, distEnv.ctx);
     assert.equal(typeof distEnv.win.Spotlight.open, 'function');
     assert.equal(typeof distEnv.win.Spotlight.rescan, 'function');
   });
@@ -2242,11 +2248,22 @@ describe('Spotlight JS', () => {
     assert.ok(opAfterUp > opAfter30);
 
     // Closing clears WebGL immediately and hides all HUD elements synchronously.
+    assert.equal(env.doc.body.classList.contains('spot-page-bg'), true);
+    assert.equal(env.doc.body.classList.contains('spot-page-dim'), true);
     const clearsBefore = clearCalls;
     S.instance.close();
     assert.equal(nodes.topbar.style.opacity, '0.000');
     assert.equal(nodes.ui.style.visibility, 'hidden');
     assert.equal(nodes.glassCanvas.style.visibility, 'hidden');
     assert.ok(clearCalls > clearsBefore);
+    assert.match(env.doc.body.style.transition, /background-color 550ms/);
+    assert.equal(env.doc.body.classList.contains('spot-page-dim'), false);
+    assert.equal(env.doc.body.classList.contains('spot-page-anim'), true);
+    env.win._advance(700);
+    assert.equal(env.doc.body.style.backgroundColor, '');
+    assert.equal(env.doc.body.style.transition, '');
+    assert.equal(env.doc.body.classList.contains('spot-page-bg'), false);
+    assert.equal(env.doc.body.classList.contains('spot-page-dim'), false);
+    assert.equal(env.doc.body.classList.contains('spot-page-anim'), false);
   });
 });

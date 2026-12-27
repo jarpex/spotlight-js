@@ -184,6 +184,9 @@
   const CLASS_OPEN = 'spot-open';
   const CLASS_HAS_WEBGL = 'spot-has-webgl';
   const CLASS_GLASS_FALLBACK = 'spot-glass-fallback';
+  const CLASS_PAGE_BG = 'spot-page-bg';
+  const CLASS_PAGE_ANIM = 'spot-page-anim';
+  const CLASS_PAGE_DIM = 'spot-page-dim';
 
   // --- Liquid Glass HUD ---
   const HUD_SLIDE_PX = 14;
@@ -562,7 +565,14 @@
       colorSpace === 'display-p3'
         ? [0.22897, 0.69174, 0.07929]
         : [0.2126, 0.7152, 0.0722];
+    const hasFloatBuffer =
+      typeof gl.getExtension === 'function' &&
+      Boolean(
+        gl.getExtension('EXT_color_buffer_float') ||
+        gl.getExtension('EXT_color_buffer_half_float'),
+      );
     const wantHdr = () =>
+      hasFloatBuffer &&
       Boolean(matchMediaSafe('(dynamic-range: high)').matches) &&
       typeof gl.drawingBufferStorage === 'function';
     let hdrExtended = false;
@@ -1840,6 +1850,11 @@ void main(){
     #hudTarget = 0;
     #themeMedia = null;
     #themeChangeHandler = null;
+    #bodyBgActive = false;
+    #usePageBg = false;
+    #savedBodyBgInline = '';
+    #savedBodyTransitionInline = '';
+    #savedBodyBgComputed = '';
 
     constructor() {
       this.collections = [];
@@ -2999,6 +3014,118 @@ void main(){
       });
     }
 
+    #readHostBodyBg() {
+      const readBg = (el) => {
+        if (!el || typeof window.getComputedStyle !== 'function') {
+          return '';
+        }
+        const val = window.getComputedStyle(el).backgroundColor || '';
+        return val && val !== 'transparent' && val !== 'rgba(0, 0, 0, 0)'
+          ? val
+          : '';
+      };
+      return readBg(document.body) || readBg(document.documentElement);
+    }
+
+    #buildBodyBgTransition(duration) {
+      if (duration <= 0 || prefersReducedMotion()) {
+        return this.#savedBodyTransitionInline;
+      }
+      const bgTrans = `background-color ${duration}ms cubic-bezier(${BEZIER_X1}, ${BEZIER_Y1}, ${BEZIER_X2}, ${BEZIER_Y2})`;
+      return this.#savedBodyTransitionInline
+        ? `${this.#savedBodyTransitionInline}, ${bgTrans}`
+        : bgTrans;
+    }
+
+    #canUseBodyPageBg(body) {
+      if (!body || typeof window.getComputedStyle !== 'function') {
+        return false;
+      }
+      const bgImg = window.getComputedStyle(body).backgroundImage || 'none';
+      return bgImg === 'none' || bgImg === '';
+    }
+
+    #setPageOpacityVar(body, value) {
+      if (!body || !body.style) {
+        return;
+      }
+      if (value === '') {
+        if (typeof body.style.removeProperty === 'function') {
+          body.style.removeProperty('--spot-page-opacity');
+        }
+        return;
+      }
+      if (typeof body.style.setProperty === 'function') {
+        body.style.setProperty('--spot-page-opacity', value);
+      }
+    }
+
+    #applyPageDimState(body, dim, animated) {
+      if (!this.#usePageBg || !body || !body.classList) {
+        return;
+      }
+      this.#setPageOpacityVar(body, '');
+      body.classList.add(CLASS_PAGE_BG);
+      if (animated) {
+        body.classList.add(CLASS_PAGE_ANIM);
+      } else {
+        body.classList.remove(CLASS_PAGE_ANIM);
+      }
+      if (dim) {
+        body.classList.add(CLASS_PAGE_DIM);
+      } else {
+        body.classList.remove(CLASS_PAGE_DIM);
+      }
+    }
+
+    // Fade host children over body background so iOS 26 Safari animates chrome tint smoothly.
+    #syncBodyBg(active, duration = SHARED_ELEMENT_TRANSITION_DURATION) {
+      const body = document.body;
+      if (!body || !body.style) {
+        return;
+      }
+      const animated = duration > 0 && !prefersReducedMotion();
+      if (active) {
+        if (!this.#bodyBgActive) {
+          this.#savedBodyBgInline = body.style.backgroundColor || '';
+          this.#savedBodyTransitionInline = body.style.transition || '';
+          this.#savedBodyBgComputed = this.#readHostBodyBg();
+          this.#usePageBg = this.#canUseBodyPageBg(body);
+          this.#bodyBgActive = true;
+        }
+        this.#applyPageDimState(body, true, animated);
+        body.style.transition = this.#buildBodyBgTransition(duration);
+        body.style.backgroundColor = this.#getPreferredBgCss();
+        return;
+      }
+      if (!this.#bodyBgActive) {
+        return;
+      }
+      if (!animated) {
+        this.#restoreBodyBg();
+        return;
+      }
+      this.#applyPageDimState(body, false, true);
+      body.style.transition = this.#buildBodyBgTransition(duration);
+      body.style.backgroundColor =
+        this.#savedBodyBgComputed || this.#savedBodyBgInline;
+    }
+
+    #restoreBodyBg() {
+      const body = document.body;
+      if (!this.#bodyBgActive || !body || !body.style) {
+        return;
+      }
+      if (body.classList) {
+        body.classList.remove(CLASS_PAGE_BG, CLASS_PAGE_ANIM, CLASS_PAGE_DIM);
+      }
+      this.#setPageOpacityVar(body, '');
+      body.style.backgroundColor = this.#savedBodyBgInline;
+      body.style.transition = this.#savedBodyTransitionInline;
+      this.#bodyBgActive = false;
+      this.#usePageBg = false;
+    }
+
     #bindThemeListener() {
       if (typeof window.matchMedia !== 'function') {
         return;
@@ -3013,6 +3140,13 @@ void main(){
       this.#themeChangeHandler = () => {
         if (this.#glass) {
           this.#glass.setBg(this.#getPreferredBgCss());
+        }
+        if (
+          this.#bodyBgActive &&
+          this.#phase !== PHASE.CLOSED &&
+          this.#phase !== PHASE.CLOSING
+        ) {
+          this.#syncBodyBg(true, 0);
         }
         if (!this.#glassActive) {
           this.#syncFallbackGlassTone();
@@ -6252,10 +6386,12 @@ void main(){
       };
 
       if (duration <= 0) {
+        this.#syncBodyBg(true, 0);
         finish();
         return;
       }
 
+      this.#syncBodyBg(true, duration);
       applyProgress(0);
       if (snapshot && snapshot.element && snapshot.element.style) {
         snapshot.element.style.visibility = 'hidden';
@@ -6410,9 +6546,12 @@ void main(){
       };
 
       if (duration <= 0) {
+        this.#syncBodyBg(false, 0);
         complete();
         return;
       }
+
+      this.#syncBodyBg(false, duration);
 
       const targetRect =
         target && typeof target.getBoundingClientRect === 'function'
@@ -6600,6 +6739,19 @@ void main(){
       }
     }
 
+    #blurActiveInside(overlay) {
+      const active = document.activeElement;
+      if (
+        overlay &&
+        active &&
+        typeof overlay.contains === 'function' &&
+        overlay.contains(active) &&
+        typeof active.blur === 'function'
+      ) {
+        active.blur();
+      }
+    }
+
     #finishClose(overlay, lastFocused) {
       const closeToken = ++this.#closeCleanupToken;
       this.#setPhase(PHASE.CLOSED);
@@ -6619,6 +6771,7 @@ void main(){
           return;
         }
         if (overlay) {
+          this.#blurActiveInside(overlay);
           overlay.classList.remove(CLASS_OPEN);
           overlay.setAttribute('aria-hidden', 'true');
           overlay.style.display = 'none';
@@ -6641,6 +6794,7 @@ void main(){
           this.nodes.bg.style.transition = '';
           this.nodes.bg.style.opacity = '';
         }
+        this.#restoreBodyBg();
         this.#setUiElementsVisibility('');
         this.#resetNodeOpacities();
         this.#openThumbnailSnapshot = null;
@@ -6733,6 +6887,7 @@ void main(){
         if (this.nodes.bg) {
           this.nodes.bg.style.opacity = '1';
         }
+        this.#syncBodyBg(true, 0);
         this.#setPhase(PHASE.IDLE);
         this.#showUi();
         this.#announce('Invalid image URL blocked for safety.');
@@ -6764,6 +6919,7 @@ void main(){
         if (this.nodes.bg) {
           this.nodes.bg.style.opacity = '1';
         }
+        this.#syncBodyBg(true, 0);
         this.#setPhase(PHASE.IDLE);
         this.#showUi();
       };
@@ -6978,6 +7134,15 @@ void main(){
         this.#lastSwipeBgOpacity = bgOpacityStr;
         this.nodes.bg.style.opacity = bgOpacityStr;
       }
+      if (this.#bodyBgActive && this.#usePageBg && document.body) {
+        if (document.body.classList) {
+          document.body.classList.remove(CLASS_PAGE_ANIM);
+        }
+        this.#setPageOpacityVar(
+          document.body,
+          String(clamp(1 - bgOpacity, 0, 1)),
+        );
+      }
       this.#setSwipeRadius(radius, effectiveScale);
     }
 
@@ -7163,6 +7328,21 @@ void main(){
       }
     }
 
+    #resetPageOpacityAfterSwipe() {
+      if (
+        this.#bodyBgActive &&
+        this.#usePageBg &&
+        this.state.open &&
+        this.#phase !== PHASE.OPENING &&
+        document.body
+      ) {
+        this.#setPageOpacityVar(document.body, '');
+        if (document.body.classList) {
+          document.body.classList.add(CLASS_PAGE_ANIM);
+        }
+      }
+    }
+
     #clearSwipeAnimationEffects() {
       this.#cancelSwipeFade();
       this.#resetNodeOpacities();
@@ -7174,6 +7354,7 @@ void main(){
       ) {
         this.nodes.bg.style.opacity = '1';
       }
+      this.#resetPageOpacityAfterSwipe();
       this.#currentSwipeRadius = 0;
       this.#currentSwipeBgOpacity = 1;
       this.#swipeUiFactor = 1;
@@ -7187,6 +7368,7 @@ void main(){
     }
 
     #destroyGlassAndTheme() {
+      this.#restoreBodyBg();
       if (this.#themeMedia && this.#themeChangeHandler) {
         this.#themeMedia.removeEventListener(
           'change',
@@ -7795,6 +7977,9 @@ void main(){
       #spot-overlay, #spot-overlay *, #spot-overlay *::before, #spot-overlay *::after { box-sizing:border-box; }
       #spot-overlay, #spot-overlay * { -webkit-user-select:none; user-select:none; }
       #spot-bg { position:fixed; inset:0; background:var(--spot-bg); opacity:0; will-change:opacity; }
+      body.spot-page-bg #spot-bg { background:transparent; }
+      body.spot-page-anim > :not(#spot-overlay):not(script):not(style):not(link):not(template) { transition:opacity ${SHARED_ELEMENT_TRANSITION_DURATION}ms cubic-bezier(${BEZIER_X1},${BEZIER_Y1},${BEZIER_X2},${BEZIER_Y2}) !important; }
+      body.spot-page-dim > :not(#spot-overlay):not(script):not(style):not(link):not(template) { opacity:var(--spot-page-opacity, 0) !important; }
       #spot-shell { position:fixed; inset:0; pointer-events:none; outline:none; }
       #spot-stage { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; z-index:1; }
       #spot-glass-canvas { position:fixed; inset:0; width:100%; height:100%; pointer-events:none; z-index:2; display:none; }
