@@ -470,6 +470,10 @@
     retakenFromPaging: false,
     atLeftEdge: false,
     atRightEdge: false,
+    atTopEdge: false,
+    atBottomEdge: false,
+    settlingX: false,
+    settlingY: false,
     velocityY: 0,
     velocitySamples: [],
     ...overrides,
@@ -3333,10 +3337,12 @@
         this.#abortCarouselToAnchor();
       }
       if (this.#phase === PHASE.SWIPE_CLOSE) {
-        this.state.translateX = 0;
-        this.state.translateY = 0;
-        this.renderState.translateX = 0;
-        this.renderState.translateY = 0;
+        this.state.translateX = this.#swipeCloseStartX;
+        this.state.translateY = this.#swipeCloseStartY;
+        this.renderState.translateX = this.#swipeCloseStartX;
+        this.renderState.translateY = this.#swipeCloseStartY;
+        this.#swipeCloseStartX = 0;
+        this.#swipeCloseStartY = 0;
         this.#clearSwipeAnimationEffects();
       }
       this.#isPinching = true;
@@ -3354,12 +3360,22 @@
     #getTouchEdgeFlags() {
       const isZoomed = this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON;
       if (!isZoomed) {
-        return { atLeftEdge: false, atRightEdge: false };
+        return {
+          atLeftEdge: false,
+          atRightEdge: false,
+          atTopEdge: false,
+          atBottomEdge: false,
+        };
       }
       const canvasRect = this.#getCanvasRect();
       const limitX = Math.max(
         0,
         (this.state.fittedWidth * this.state.scale - canvasRect.width) *
+          CENTER_OFFSET,
+      );
+      const limitY = Math.max(
+        0,
+        (this.state.fittedHeight * this.state.scale - canvasRect.height) *
           CENTER_OFFSET,
       );
       return {
@@ -3369,7 +3385,22 @@
         atRightEdge:
           limitX <= ZOOM_EDGE_EPSILON ||
           this.state.translateX <= -limitX + ZOOM_EDGE_EPSILON,
+        atTopEdge:
+          limitY <= ZOOM_EDGE_EPSILON ||
+          this.state.translateY >= limitY - ZOOM_EDGE_EPSILON,
+        atBottomEdge:
+          limitY <= ZOOM_EDGE_EPSILON ||
+          this.state.translateY <= -limitY + ZOOM_EDGE_EPSILON,
       };
+    }
+
+    #initPanSettling(state) {
+      state.settlingX =
+        Math.abs(this.state.translateX - this.renderState.translateX) >
+        CONVERGENCE_TRANSLATE;
+      state.settlingY =
+        Math.abs(this.state.translateY - this.renderState.translateY) >
+        CONVERGENCE_TRANSLATE;
     }
 
     #handleTouchStart(e) {
@@ -3432,7 +3463,54 @@
       };
     }
 
+    #snapZoomToVerticalEdge(pullingDown) {
+      const canvasRect = this.#getCanvasRect();
+      const limitY = Math.max(
+        0,
+        (this.state.fittedHeight * this.state.scale - canvasRect.height) *
+          CENTER_OFFSET,
+      );
+      const edgeY = pullingDown ? limitY : -limitY;
+      const nextTy =
+        Math.abs(this.state.translateY - edgeY) <= ZOOM_EDGE_EPSILON
+          ? edgeY
+          : this.state.translateY;
+      this.state.translateY = nextTy;
+      this.renderState.translateY = nextTy;
+    }
+
+    #beginTouchSwipeClose(state) {
+      this.#swipeCloseStartX = this.state.translateX;
+      this.#swipeCloseStartY = this.state.translateY;
+      state.mode = 'swipe-close';
+      this.#setPhase(PHASE.SWIPE_CLOSE);
+    }
+
+    #tryStartEdgeSwipeClose(state, dx, dy) {
+      if (
+        Math.abs(dy) <= Math.abs(dx) ||
+        Math.abs(this.state.translateY - this.renderState.translateY) >
+          CONVERGENCE_TRANSLATE
+      ) {
+        return false;
+      }
+      const canDown = dy > 0 && state.atTopEdge;
+      const canUp = dy < 0 && state.atBottomEdge;
+      if (!canDown && !canUp) {
+        return false;
+      }
+      this.#snapZoomToVerticalEdge(canDown);
+      this.#beginTouchSwipeClose(state);
+      return true;
+    }
+
     #tryStartEdgePaging(state, dx, dy) {
+      if (
+        Math.abs(this.state.translateX - this.renderState.translateX) >
+        CONVERGENCE_TRANSLATE
+      ) {
+        return false;
+      }
       const absDx = Math.abs(dx);
       const absDy = Math.abs(dy);
       if (absDx < absDy * TOUCH_PAGING_HORIZONTAL_INTENT_RATIO) {
@@ -3463,19 +3541,22 @@
       }
       const isZoomed = this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON;
       if (isZoomed) {
+        if (this.#tryStartEdgeSwipeClose(state, dx, dy)) {
+          return true;
+        }
         if (this.#tryStartEdgePaging(state, dx, dy)) {
           return true;
         }
         state.mode = 'pan';
+        this.#initPanSettling(state);
         this.#setPhase(PHASE.PANNING);
         return true;
       }
 
       const absDx = Math.abs(dx);
       const absDy = Math.abs(dy);
-      if (dy > 0 && absDy > absDx) {
-        state.mode = 'swipe-close';
-        this.#setPhase(PHASE.SWIPE_CLOSE);
+      if (absDy > absDx) {
+        this.#beginTouchSwipeClose(state);
         return true;
       }
       if (absDx >= absDy * TOUCH_PAGING_HORIZONTAL_INTENT_RATIO) {
@@ -3546,7 +3627,7 @@
         const factor = dist / state.pinchDist;
         this.#zoomAtPoint(factor, midX, midY);
       } else {
-        this.#constrainAndSync();
+        this.#constrainForActiveZoom();
         this.#syncRenderStateImmediate();
       }
       state.pinchDist = dist;
@@ -3555,6 +3636,9 @@
     }
 
     #tryHandoffPanToPaging(state, touch, now, prevTx) {
+      if (state.settlingX) {
+        return false;
+      }
       const stepDx = touch.clientX - state.lastX;
       const stepDy = touch.clientY - state.lastY;
       if (
@@ -3594,18 +3678,85 @@
       return true;
     }
 
+    #tryHandoffPanToSwipeClose(state, touch, prevTy) {
+      if (state.settlingY) {
+        return false;
+      }
+      const stepDx = touch.clientX - state.lastX;
+      const stepDy = touch.clientY - state.lastY;
+      if (Math.abs(stepDy) <= Math.abs(stepDx)) {
+        return false;
+      }
+      const canvasRect = this.#getCanvasRect();
+      const limitY = Math.max(
+        0,
+        (this.state.fittedHeight * this.state.scale - canvasRect.height) *
+          CENTER_OFFSET,
+      );
+      const pushDown =
+        stepDy > 0 && Math.abs(prevTy - limitY) <= ZOOM_EDGE_EPSILON;
+      const pushUp =
+        stepDy < 0 && Math.abs(prevTy - -limitY) <= ZOOM_EDGE_EPSILON;
+      if (!pushDown && !pushUp) {
+        return false;
+      }
+      this.#snapZoomToVerticalEdge(pushDown);
+      this.#beginTouchSwipeClose(state);
+      state.startX = touch.clientX;
+      state.startY = touch.clientY;
+      state.velocityY = 0;
+      return true;
+    }
+
+    #syncPanRenderState(state) {
+      const rs = this.renderState;
+      const s = this.state;
+      const settlingScale = Math.abs(s.scale - rs.scale) > CONVERGENCE_SCALE;
+      if (!state.settlingX && !state.settlingY && !settlingScale) {
+        this.#syncRenderStateImmediate();
+        return;
+      }
+      if (state.settlingX) {
+        state.settlingX =
+          Math.abs(s.translateX - rs.translateX) > CONVERGENCE_TRANSLATE;
+      }
+      if (!state.settlingX) {
+        rs.translateX = s.translateX;
+      }
+      if (state.settlingY) {
+        state.settlingY =
+          Math.abs(s.translateY - rs.translateY) > CONVERGENCE_TRANSLATE;
+      }
+      if (!state.settlingY) {
+        rs.translateY = s.translateY;
+      }
+      if (!settlingScale) {
+        rs.scale = s.scale;
+      }
+      if (state.settlingX || state.settlingY || settlingScale) {
+        this.#applyTransform({ immediate: true, source: rs });
+        this.#startRenderLoop();
+      } else {
+        this.#syncRenderStateImmediate();
+      }
+    }
+
     #applySingleTouchMove(state, touch, now) {
       if (state.mode === 'paging') {
         this.#updateTouchPagingDrag(state, touch, now);
       } else if (state.mode === 'pan') {
         const prevTx = this.state.translateX;
+        const prevTy = this.state.translateY;
         if (this.#tryHandoffPanToPaging(state, touch, now, prevTx)) {
+          return;
+        }
+        if (this.#tryHandoffPanToSwipeClose(state, touch, prevTy)) {
           return;
         }
         this.state.translateX += touch.clientX - state.lastX;
         this.state.translateY += touch.clientY - state.lastY;
         this.#constrainAndSync();
-        this.#syncRenderStateImmediate();
+        this.#syncPanRenderState(state);
       } else if (state.mode === 'swipe-close') {
         const stepDx = touch.clientX - state.lastX;
         const stepDy = touch.clientY - state.lastY;
@@ -3613,7 +3764,7 @@
         if (dt > 0) {
           state.velocityY = stepDy / dt;
         }
-        const damped = this.#applyFriction(stepDx, stepDy);
+        const damped = this.#applyFriction(stepDx, stepDy, true);
         this.state.translateX += damped.dx;
         this.state.translateY += damped.dy;
         this.#syncRenderStateImmediate();
@@ -3732,12 +3883,18 @@
     #handlePinchDropToOneFinger(state, remaining) {
       this.#isPinching = false;
       if (this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON) {
+        this.#constrainAndSync();
         this.#setPhase(PHASE.PANNING);
-        this.#touchState = createTouchState(
+        const nextState = createTouchState(
           remaining,
           window.performance.now(),
-          { mode: 'pan' },
+          { mode: 'pan', ...this.#getTouchEdgeFlags() },
         );
+        this.#initPanSettling(nextState);
+        this.#touchState = nextState;
+        if (nextState.settlingX || nextState.settlingY) {
+          this.#startRenderLoop();
+        }
         return;
       }
       this.#finishPinchOrBounceBack();
@@ -3749,17 +3906,22 @@
     }
 
     #finishSwipeCloseTouch(state) {
-      const totalDy = this.state.translateY;
+      const deltaY = this.state.translateY - this.#swipeCloseStartY;
+      const absDy = Math.abs(deltaY);
+      const velocityAlongSwipe =
+        deltaY > 0 ? state.velocityY : -state.velocityY;
       const shouldClose =
-        totalDy > SWIPE_DOWN_THRESHOLD ||
-        (totalDy > SWIPE_CLOSE_MIN_DISTANCE &&
-          state.velocityY > SWIPE_CLOSE_VELOCITY_THRESHOLD);
+        absDy > SWIPE_DOWN_THRESHOLD ||
+        (absDy > SWIPE_CLOSE_MIN_DISTANCE &&
+          velocityAlongSwipe > SWIPE_CLOSE_VELOCITY_THRESHOLD);
       if (shouldClose) {
         this.close();
         return;
       }
-      this.state.translateX = 0;
-      this.state.translateY = 0;
+      this.state.translateX = this.#swipeCloseStartX;
+      this.state.translateY = this.#swipeCloseStartY;
+      this.#swipeCloseStartX = 0;
+      this.#swipeCloseStartY = 0;
       this.#setPhase(PHASE.IDLE);
       this.#startRenderLoop();
     }
@@ -3824,8 +3986,10 @@
         return;
       }
       if (state.mode === 'swipe-close') {
-        this.state.translateX = 0;
-        this.state.translateY = 0;
+        this.state.translateX = this.#swipeCloseStartX;
+        this.state.translateY = this.#swipeCloseStartY;
+        this.#swipeCloseStartX = 0;
+        this.#swipeCloseStartY = 0;
         this.#clearSwipeAnimationEffects();
         this.#setPhase(PHASE.IDLE);
         this.#startRenderLoop();
@@ -4765,6 +4929,8 @@
       this.renderState.translateY = 0;
       this.#currentSwipeRadius = 0;
       this.#currentSwipeBgOpacity = 1;
+      this.#lastSwipeUiOpacity = '';
+      this.#lastSwipeBgOpacity = '';
       this.#renderActive = false;
       this.#resetNodeOpacities();
       if (this.#phase === PHASE.OPENING && this.nodes && this.nodes.bg) {
@@ -4868,6 +5034,14 @@
 
     #clearSwipeAnimationEffects() {
       this.#resetNodeOpacities();
+      if (
+        this.nodes &&
+        this.nodes.bg &&
+        this.state.open &&
+        this.#phase !== PHASE.OPENING
+      ) {
+        this.nodes.bg.style.opacity = '1';
+      }
       this.#currentSwipeRadius = 0;
       this.#currentSwipeBgOpacity = 1;
       this.#lastSwipeUiOpacity = '';
@@ -4879,7 +5053,12 @@
 
     #updateSwipeVisuals(translateY) {
       if (this.#phase !== PHASE.SWIPE_CLOSE || !Number.isFinite(translateY)) {
-        if (this.#currentSwipeRadius > 0 || this.#currentSwipeBgOpacity < 1) {
+        if (
+          this.#currentSwipeRadius > 0 ||
+          this.#currentSwipeBgOpacity < 1 ||
+          this.#lastSwipeUiOpacity !== '' ||
+          this.#lastSwipeBgOpacity !== ''
+        ) {
           this.#clearSwipeAnimationEffects();
         }
         return;
@@ -4929,11 +5108,12 @@
       if (!this.nodes || !this.nodes.transform) {
         return;
       }
-      const { scale, translateX, translateY } = this.state;
+      const source = options.source || this.state;
+      const { scale, translateX, translateY } = source;
       this.nodes.transform.style.transition = options.immediate ? 'none' : '';
       this.nodes.transform.style.transform = `translate3d(${translateX}px, ${translateY}px, 0) scale(${scale})`;
       this.#updateZoomDisplay(scale);
-      this.#updateCursor(this.state);
+      this.#updateCursor(source);
     }
 
     #updateZoomDisplay(scale) {
@@ -5008,22 +5188,21 @@
       this.#startRenderLoop();
     }
 
-    #applyFriction(dx, dy) {
+    #applyFriction(dx, dy, allowNegativeY = false) {
       let dDy = dy;
       let dDx = dx;
       const ty = this.state.translateY - this.#swipeCloseStartY;
       const tx = this.state.translateX - this.#swipeCloseStartX;
       const maxY = window.innerHeight / FRICTION_Y_MAX;
       const maxX = window.innerWidth / FRICTION_X_SCALE;
+      const nextTy = ty + dDy;
 
-      if (ty + dDy < 0) {
+      if (!allowNegativeY && nextTy < 0) {
         dDy *=
-          Math.max(
-            FRICTION_DAMPEN_MIN,
-            Math.exp((ty + dDy) / FRICTION_EXP_SCALE),
-          ) * FRICTION_MULTIPLIER;
-      } else if (ty + dDy > maxY) {
-        const overflow = ty + dDy - maxY;
+          Math.max(FRICTION_DAMPEN_MIN, Math.exp(nextTy / FRICTION_EXP_SCALE)) *
+          FRICTION_MULTIPLIER;
+      } else if (Math.abs(nextTy) > maxY) {
+        const overflow = Math.abs(nextTy) - maxY;
         dDy *=
           Math.max(
             FRICTION_DAMPEN_MIN,

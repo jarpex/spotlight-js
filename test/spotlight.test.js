@@ -1400,4 +1400,318 @@ describe('Spotlight JS', () => {
       'translate3d(-195px, 0px, 0) scale(2)',
     );
   });
+
+  it('closes on upward touch swipe, preserves bg on cancel, and prevents reverse-flick close', () => {
+    const env = createMockEnv({ width: 390, height: 844, mac: false });
+    env.addGallery();
+    const { S, nodes, canvas } = openViewer(env, SRC_CODE, 0, 390, 844);
+
+    // Tiny downward swipe released immediately keeps gallery background visible.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 1, clientX: 200, clientY: 400 }],
+      }),
+    );
+    env.win._advance(16);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 1, clientX: 200, clientY: 420 }],
+      }),
+    );
+    assert.ok(Number(nodes.bg.style.opacity) < 1);
+    assert.ok(Number(nodes.bg.style.opacity) > 0);
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 1 }],
+      }),
+    );
+    env.win._advance(400);
+    assert.equal(S.instance.state.open, true);
+    assert.equal(nodes.bg.style.opacity, '1');
+    assert.equal(S.instance.state.translateY, 0);
+
+    // Pulling down then dragging all the way back to 0 and releasing keeps bg visible.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 2, clientX: 200, clientY: 400 }],
+      }),
+    );
+    env.win._advance(16);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 2, clientX: 200, clientY: 450 }],
+      }),
+    );
+    env.win._advance(16);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 2, clientX: 200, clientY: 400 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 2 }],
+      }),
+    );
+    env.win._advance(400);
+    assert.equal(S.instance.state.open, true);
+    assert.equal(nodes.bg.style.opacity, '1');
+
+    // Downward drag reversed upward sharply cancels instead of closing.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 3, clientX: 200, clientY: 400 }],
+      }),
+    );
+    env.win._advance(16);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 3, clientX: 200, clientY: 480 }],
+      }),
+    );
+    env.win._advance(16);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 3, clientX: 200, clientY: 450 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 3 }],
+      }),
+    );
+    env.win._advance(400);
+    assert.equal(S.instance.state.open, true);
+    assert.equal(nodes.bg.style.opacity, '1');
+
+    // Trackpad swipe-close cancel also keeps background visible.
+    canvas.dispatchEvent(
+      env.makeEvent('wheel', {
+        deltaX: 0,
+        deltaY: 20,
+        deltaMode: 0,
+        ctrlKey: false,
+        clientX: 200,
+        clientY: 400,
+      }),
+    );
+    env.win._advance(250);
+    assert.equal(S.instance.state.open, true);
+    assert.equal(nodes.bg.style.opacity, '1');
+
+    // Upward swipe beyond distance threshold closes viewer.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 4, clientX: 200, clientY: 500 }],
+      }),
+    );
+    env.win._advance(200);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 4, clientX: 200, clientY: 360 }],
+      }),
+    );
+    assert.ok(S.instance.state.translateY < -100);
+    assert.ok(Number(nodes.bg.style.opacity) < 0.2);
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 4 }],
+      }),
+    );
+    assert.equal(S.instance.state.open, false);
+    env.win._advance(700);
+
+    // Upward flick closes viewer too.
+    S.open(0, 0);
+    env.win._flush(40, 20);
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 5, clientX: 200, clientY: 500 }],
+      }),
+    );
+    env.win._advance(20);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 5, clientX: 200, clientY: 460 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 5 }],
+      }),
+    );
+    assert.equal(S.instance.state.open, false);
+  });
+
+  it('animates pinch-pan overshoot smoothly when dropping to one finger or panning', () => {
+    const env = createMockEnv({ width: 390, height: 844, mac: false });
+    env.addGallery();
+    const { S, canvas } = openViewer(env, SRC_CODE, 0, 390, 844);
+
+    // Small 2-finger zoom to 1.2x (fitted 390x195 -> 468x234; limitX=39, limitY=0).
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [
+          { identifier: 1, clientX: 145, clientY: 422 },
+          { identifier: 2, clientX: 245, clientY: 422 },
+        ],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [
+          { identifier: 1, clientX: 135, clientY: 502 },
+          { identifier: 2, clientX: 255, clientY: 502 },
+        ],
+      }),
+    );
+    const pinchTy = S.instance.renderState.translateY;
+    assert.ok(S.instance.state.scale > 1.15 && S.instance.state.scale < 1.25);
+    assert.ok(pinchTy > 50);
+
+    // Dropping to 1 finger keeps renderState near pinchTy and glides smoothly back to 0.
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [{ identifier: 2, clientX: 255, clientY: 502 }],
+        changedTouches: [{ identifier: 1 }],
+      }),
+    );
+    assert.equal(S.instance.state.translateY, 0);
+    assert.ok(S.instance.renderState.translateY > pinchTy * 0.9);
+
+    // Moving the remaining finger horizontally must NOT snap Y to 0.
+    env.win._flush(1, 16);
+    const tyBeforePan = S.instance.renderState.translateY;
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 2, clientX: 245, clientY: 502 }],
+      }),
+    );
+    assert.ok(S.instance.renderState.translateY > tyBeforePan * 0.9);
+    assert.equal(
+      S.instance.renderState.translateX,
+      S.instance.state.translateX,
+    );
+
+    // Completing gesture lets Y converge smoothly to 0.
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 2 }],
+      }),
+    );
+    env.win._flush(1, 16);
+    assert.ok(S.instance.renderState.translateY > 0);
+    assert.ok(S.instance.renderState.translateY < tyBeforePan);
+    env.win._advance(600);
+    assert.equal(S.instance.renderState.translateY, 0);
+  });
+
+  it('closes zoomed images on vertical boundary swipe and continuous pan handoff', () => {
+    const env = createMockEnv({ width: 390, height: 844, mac: false });
+    env.addGallery();
+    const { S, nodes, canvas } = openViewer(env, SRC_CODE, 0, 390, 844);
+
+    // Zoom to 6x (fitted 390x195 -> 2340x1170; limitX=975, limitY=163).
+    S.instance.state.scale = 6;
+    S.instance.renderState.scale = 6;
+    S.instance.state.translateX = 120;
+    S.instance.renderState.translateX = 120;
+    S.instance.state.translateY = 0;
+    S.instance.renderState.translateY = 0;
+
+    // Starting swipe from vertical center pans to top edge without closing.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 1, clientX: 200, clientY: 300 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 1, clientX: 200, clientY: 500 }],
+      }),
+    );
+    assert.equal(S.instance.state.translateY, 163);
+    assert.equal(nodes.bg.style.opacity, '1');
+
+    // Continuing downward in the same gesture hands off to swipe-close anchored at edge.
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 1, clientX: 200, clientY: 530 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 1, clientX: 200, clientY: 580 }],
+      }),
+    );
+    assert.ok(S.instance.state.translateY > 163);
+    assert.ok(Number(nodes.bg.style.opacity) < 1);
+    assert.ok(Number(nodes.bg.style.opacity) > 0);
+
+    // Cancelling zoomed swipe-close restores original zoomed offset and opaque backdrop.
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 1 }],
+      }),
+    );
+    env.win._advance(500);
+    assert.equal(S.instance.state.open, true);
+    assert.equal(S.instance.state.translateX, 120);
+    assert.equal(S.instance.state.translateY, 163);
+    assert.equal(nodes.bg.style.opacity, '1');
+
+    // New downward swipe starting already at top edge closes the viewer.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 2, clientX: 200, clientY: 300 }],
+      }),
+    );
+    env.win._advance(20);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 2, clientX: 200, clientY: 440 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 2 }],
+      }),
+    );
+    assert.equal(S.instance.state.open, false);
+    env.win._advance(700);
+
+    // Upward swipe starting at bottom edge of zoomed image closes too.
+    S.open(0, 0);
+    env.win._flush(40, 20);
+    S.instance.state.scale = 6;
+    S.instance.renderState.scale = 6;
+    S.instance.state.translateY = -163;
+    S.instance.renderState.translateY = -163;
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 3, clientX: 200, clientY: 500 }],
+      }),
+    );
+    env.win._advance(20);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 3, clientX: 200, clientY: 360 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 3 }],
+      }),
+    );
+    assert.equal(S.instance.state.open, false);
+  });
 });
