@@ -46,17 +46,30 @@ function createMockEnv({ width = 1000, height = 800, mac = true } = {}) {
     };
   };
 
-  const makeStyle = () =>
-    new Proxy(
+  const makeStyle = () => {
+    const custom = new Map();
+    return new Proxy(
       {},
       {
-        get: (t, k) => (k in t ? t[k] : ''),
+        get: (t, k) => {
+          if (k === 'setProperty') {
+            return (p, v) => custom.set(p, String(v));
+          }
+          if (k === 'removeProperty') {
+            return (p) => custom.delete(p);
+          }
+          if (k === 'getPropertyValue') {
+            return (p) => custom.get(p) || '';
+          }
+          return k in t ? t[k] : '';
+        },
         set: (t, k, v) => {
           t[k] = String(v);
           return true;
         },
       },
     );
+  };
 
   const matchesSimple = (el, sel) => {
     if (!el || el.nodeType !== 1) {
@@ -1427,6 +1440,10 @@ describe('Spotlight JS', () => {
     const dragBgOpacity = Number(nodes.bg.style.opacity);
     assert.ok(dragBgOpacity < 1);
     assert.ok(dragBgOpacity > 0);
+    const dragPageOpacity = Number(
+      env.doc.body.style.getPropertyValue('--spot-page-opacity'),
+    );
+    assert.ok(Math.abs(dragPageOpacity - (1 - dragBgOpacity)) < 0.001);
     canvas.dispatchEvent(
       env.makeEvent('touchend', {
         touches: [],
@@ -1437,10 +1454,18 @@ describe('Spotlight JS', () => {
     assert.ok(S.instance.renderState.translateY > 5);
     assert.ok(Number(nodes.bg.style.opacity) < 1);
     assert.ok(Number(nodes.bg.style.opacity) >= dragBgOpacity);
+    assert.ok(
+      Number(env.doc.body.style.getPropertyValue('--spot-page-opacity')) <=
+        dragPageOpacity,
+    );
     assert.ok(nodes.imgNode.style.borderRadius !== '');
     env.win._advance(400);
     assert.equal(S.instance.state.open, true);
     assert.equal(nodes.bg.style.opacity, '1');
+    assert.equal(
+      env.doc.body.style.getPropertyValue('--spot-page-opacity'),
+      '',
+    );
     assert.equal(S.instance.state.translateY, 0);
     assert.equal(nodes.imgNode.style.borderRadius, '');
 
@@ -2265,5 +2290,59 @@ describe('Spotlight JS', () => {
     assert.equal(env.doc.body.classList.contains('spot-page-bg'), false);
     assert.equal(env.doc.body.classList.contains('spot-page-dim'), false);
     assert.equal(env.doc.body.classList.contains('spot-page-anim'), false);
+  });
+
+  it('classifies scaled Windows Chrome mouse wheels as mouse and hides active thumbnail on navigation', () => {
+    const env = createMockEnv({ width: 1200, height: 800, mac: false });
+    const g = env.addGallery();
+    const { S, canvas } = openViewer(env, SRC_CODE, 0, 1200, 800);
+    assert.equal(g.imgs[0].style.visibility, 'hidden');
+    assert.equal(g.imgs[1].style.visibility, '');
+
+    // Scaled Windows Chrome mouse notch (fractional deltaY < 100, non-120 wheelDelta).
+    canvas.dispatchEvent(
+      env.makeEvent('wheel', {
+        deltaX: -0,
+        deltaY: 86.20689135173286,
+        deltaMode: 0,
+        wheelDelta: -89,
+        wheelDeltaX: 0,
+        wheelDeltaY: -89,
+        ctrlKey: false,
+        clientX: 600,
+        clientY: 400,
+      }),
+    );
+    assert.equal(env.doc.body.classList.contains('using-mouse'), true);
+    assert.equal(env.doc.body.classList.contains('using-trackpad'), false);
+    env.win._advance(900);
+    assert.equal(S.instance.state.itemIndex, 1);
+
+    // Navigating to slide 1 restores thumbnail 0 and hides thumbnail 1 until close completes.
+    assert.equal(g.imgs[0].style.visibility, '');
+    assert.equal(g.imgs[1].style.visibility, 'hidden');
+
+    // Coalesced double-notch (wheelDelta = 240) and horizontal tilt stay classified as mouse.
+    canvas.dispatchEvent(
+      env.makeEvent('wheel', {
+        deltaX: 0,
+        deltaY: 80,
+        deltaMode: 0,
+        wheelDelta: -240,
+        ctrlKey: false,
+        clientX: 600,
+        clientY: 400,
+      }),
+    );
+    assert.equal(env.doc.body.classList.contains('using-mouse'), true);
+    env.win._advance(900);
+    assert.equal(S.instance.state.itemIndex, 2);
+    assert.equal(g.imgs[1].style.visibility, '');
+    assert.equal(g.imgs[2].style.visibility, 'hidden');
+
+    S.instance.close();
+    assert.equal(g.imgs[2].style.visibility, 'hidden');
+    env.win._flush(28, 20);
+    assert.equal(g.imgs[2].style.visibility, '');
   });
 });

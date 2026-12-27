@@ -138,6 +138,9 @@
   const DOM_DELTA_PIXEL = 0;
   const MOUSE_WHEEL_DELTA_FIXED = 100;
   const MOUSE_WHEEL_WHEELDELTA_FIXED = 120;
+  const MOUSE_WHEEL_MIN_SCALED_DELTA = 50;
+  const MOUSE_WHEEL_REPEAT_MIN_DELTA = 40;
+  const MOUSE_WHEEL_REPEAT_EPSILON = 0.01;
 
   // --- Calibration ---
   const INPUT_DETECTION_DELAY = 400;
@@ -582,8 +585,8 @@
       bezelShare: 0.35,
       pullCap: 1.25,
       split: 0.14,
-      shadowY: 6,
-      shadowSigma: 18,
+      shadowY: 2,
+      shadowSigma: 5,
       shadowLight: 0.09,
       shadowDark: 0.18,
       light: {
@@ -1786,6 +1789,7 @@ void main(){
     #wheelMode = null;
     #lastCursorPos = null;
     #lastMouseWheelNav = 0;
+    #lastWheelAbsY = 0;
     #trackpadSwipeToClose = false;
     #swipeCloseStartX = 0;
     #swipeCloseStartY = 0;
@@ -2289,6 +2293,7 @@ void main(){
         deltaY: eDeltaY,
         deltaMode: eDeltaMode,
         wheelDelta,
+        wheelDeltaX,
       } = event;
 
       if (eDeltaX === 0 && eDeltaY === 0) {
@@ -2299,22 +2304,60 @@ void main(){
       }
       // macOS Safari emits horizontal two-finger trackpad swipes as DOM_DELTA_PIXEL with deltaY === 0.
       if (eDeltaY === 0) {
+        const absWdx = Math.abs(wheelDeltaX || wheelDelta || 0);
+        if (
+          !this.#isPlatformMac() &&
+          this.#isDiscreteMouseHorizontal(eDeltaX, absWdx)
+        ) {
+          return false;
+        }
         return Math.abs(eDeltaX) > 0;
       }
       return this.#isVerticalTrackpadWheel(eDeltaX, eDeltaY, wheelDelta);
     }
 
+    #isDiscreteMouseHorizontal(deltaX, absWdx) {
+      return (
+        Math.abs(deltaX) === MOUSE_WHEEL_DELTA_FIXED ||
+        (absWdx > 0 && absWdx % MOUSE_WHEEL_WHEELDELTA_FIXED === 0)
+      );
+    }
+
+    #isNonMacMouseWheel(deltaX, deltaY, absWheelDelta, prevAbsY) {
+      if (deltaX !== 0) {
+        return false;
+      }
+      const absY = Math.abs(deltaY);
+      const isScaledMouse =
+        absY >= MOUSE_WHEEL_MIN_SCALED_DELTA &&
+        !Number.isInteger(deltaY) &&
+        absWheelDelta >= MOUSE_WHEEL_MIN_SCALED_DELTA;
+      const isRepeatedMouse =
+        absY >= MOUSE_WHEEL_REPEAT_MIN_DELTA &&
+        absWheelDelta >= MOUSE_WHEEL_REPEAT_MIN_DELTA &&
+        Math.abs(absY - prevAbsY) < MOUSE_WHEEL_REPEAT_EPSILON;
+      return isScaledMouse || isRepeatedMouse;
+    }
+
     #isVerticalTrackpadWheel(deltaX, deltaY, wheelDelta) {
       const absY = Math.abs(deltaY);
       const absWheelDelta = Math.abs(wheelDelta || 0);
+      const prevAbsY = this.#lastWheelAbsY;
+      this.#lastWheelAbsY = deltaX === 0 ? absY : 0;
+
       if (
         absY === MOUSE_WHEEL_DELTA_FIXED ||
-        (deltaX === 0 && absWheelDelta === MOUSE_WHEEL_WHEELDELTA_FIXED)
+        (deltaX === 0 &&
+          absWheelDelta > 0 &&
+          absWheelDelta % MOUSE_WHEEL_WHEELDELTA_FIXED === 0)
       ) {
         return false;
       }
       if (this.#isPlatformMac()) {
         return Number.isInteger(deltaY) && absY > 0;
+      }
+      if (this.#isNonMacMouseWheel(deltaX, deltaY, absWheelDelta, prevAbsY)) {
+        return false;
       }
       return absY < MOUSE_WHEEL_DELTA_FIXED;
     }
@@ -6014,6 +6057,14 @@ void main(){
         this.#activeThumbnail.style.visibility = '';
       }
       this.#activeThumbnail = element;
+      if (
+        element &&
+        element.style &&
+        this.#phase !== PHASE.OPENING &&
+        this.#phase !== PHASE.CLOSED
+      ) {
+        element.style.visibility = 'hidden';
+      }
       this.#swipeTargetRadius = this.#readThumbnailRadius(element);
     }
 
@@ -7115,6 +7166,19 @@ void main(){
       });
     }
 
+    #syncPageBgOpacity(bgOpacity) {
+      if (!this.#bodyBgActive || !this.#usePageBg || !document.body) {
+        return;
+      }
+      if (document.body.classList) {
+        document.body.classList.remove(CLASS_PAGE_ANIM);
+      }
+      this.#setPageOpacityVar(
+        document.body,
+        String(clamp(1 - bgOpacity, 0, 1)),
+      );
+    }
+
     #applySwipeOverlayValues(bgOpacity, radius, effectiveScale, uiOpacity) {
       this.#currentSwipeBgOpacity = bgOpacity;
       this.#currentSwipeRadius = radius;
@@ -7134,15 +7198,7 @@ void main(){
         this.#lastSwipeBgOpacity = bgOpacityStr;
         this.nodes.bg.style.opacity = bgOpacityStr;
       }
-      if (this.#bodyBgActive && this.#usePageBg && document.body) {
-        if (document.body.classList) {
-          document.body.classList.remove(CLASS_PAGE_ANIM);
-        }
-        this.#setPageOpacityVar(
-          document.body,
-          String(clamp(1 - bgOpacity, 0, 1)),
-        );
-      }
+      this.#syncPageBgOpacity(bgOpacity);
       this.#setSwipeRadius(radius, effectiveScale);
     }
 
@@ -7425,6 +7481,7 @@ void main(){
       if (this.nodes.bg && bgOpacityStr !== this.#lastSwipeBgOpacity) {
         this.#lastSwipeBgOpacity = bgOpacityStr;
         this.nodes.bg.style.opacity = bgOpacityStr;
+        this.#syncPageBgOpacity(bgOpacity);
       }
 
       const maxScaleRed =
@@ -7995,8 +8052,8 @@ void main(){
       #spot-overlay [data-glass] { position:relative; display:inline-flex; align-items:center; justify-content:center; color:#111111; -webkit-font-smoothing:auto; -webkit-tap-highlight-color:transparent; transition:color 200ms ease, text-shadow 200ms ease; }
       #spot-overlay [data-glass][data-tone="dark"] { color:#ffffff; -webkit-font-smoothing:antialiased; text-shadow:0 1px 2px rgba(0,0,0,0.28); }
       #spot-overlay [data-glass][data-tone="dark"] svg { filter:drop-shadow(0 1px 1.5px rgba(0,0,0,0.24)); }
-      #spot-overlay.spot-glass-fallback [data-glass] { background:rgba(255,255,255,0.78); border:1px solid rgba(0,0,0,0.09); box-shadow:0 6px 18px rgba(0,0,0,0.08); backdrop-filter:blur(10px) saturate(140%); -webkit-backdrop-filter:blur(10px) saturate(140%); }
-      #spot-overlay.spot-glass-fallback [data-glass][data-tone="dark"] { background:rgba(28,30,36,0.72); border-color:rgba(255,255,255,0.16); box-shadow:0 6px 18px rgba(0,0,0,0.22); }
+      #spot-overlay.spot-glass-fallback [data-glass] { background:rgba(255,255,255,0.78); border:1px solid rgba(0,0,0,0.09); box-shadow:0 2px 10px rgba(0,0,0,0.08); backdrop-filter:blur(10px) saturate(140%); -webkit-backdrop-filter:blur(10px) saturate(140%); }
+      #spot-overlay.spot-glass-fallback [data-glass][data-tone="dark"] { background:rgba(28,30,36,0.72); border-color:rgba(255,255,255,0.16); box-shadow:0 2px 10px rgba(0,0,0,0.22); }
       @media (prefers-reduced-transparency: reduce) {
         #spot-overlay.spot-glass-fallback [data-glass] { background:rgba(245,246,248,0.96); backdrop-filter:none; -webkit-backdrop-filter:none; }
         #spot-overlay.spot-glass-fallback [data-glass][data-tone="dark"] { background:rgba(22,24,30,0.96); }
