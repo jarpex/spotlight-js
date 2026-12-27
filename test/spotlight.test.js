@@ -1406,7 +1406,7 @@ describe('Spotlight JS', () => {
     env.addGallery();
     const { S, nodes, canvas } = openViewer(env, SRC_CODE, 0, 390, 844);
 
-    // Tiny downward swipe released immediately keeps gallery background visible.
+    // Tiny downward swipe released animates back smoothly (not instant snap) and keeps bg.
     canvas.dispatchEvent(
       env.makeEvent('touchstart', {
         touches: [{ identifier: 1, clientX: 200, clientY: 400 }],
@@ -1418,18 +1418,25 @@ describe('Spotlight JS', () => {
         touches: [{ identifier: 1, clientX: 200, clientY: 420 }],
       }),
     );
-    assert.ok(Number(nodes.bg.style.opacity) < 1);
-    assert.ok(Number(nodes.bg.style.opacity) > 0);
+    const dragBgOpacity = Number(nodes.bg.style.opacity);
+    assert.ok(dragBgOpacity < 1);
+    assert.ok(dragBgOpacity > 0);
     canvas.dispatchEvent(
       env.makeEvent('touchend', {
         touches: [],
         changedTouches: [{ identifier: 1 }],
       }),
     );
+    env.win._flush(1, 16);
+    assert.ok(S.instance.renderState.translateY > 5);
+    assert.ok(Number(nodes.bg.style.opacity) < 1);
+    assert.ok(Number(nodes.bg.style.opacity) >= dragBgOpacity);
+    assert.ok(nodes.imgNode.style.borderRadius !== '');
     env.win._advance(400);
     assert.equal(S.instance.state.open, true);
     assert.equal(nodes.bg.style.opacity, '1');
     assert.equal(S.instance.state.translateY, 0);
+    assert.equal(nodes.imgNode.style.borderRadius, '');
 
     // Pulling down then dragging all the way back to 0 and releasing keeps bg visible.
     canvas.dispatchEvent(
@@ -1498,7 +1505,7 @@ describe('Spotlight JS', () => {
         clientY: 400,
       }),
     );
-    env.win._advance(250);
+    env.win._advance(500);
     assert.equal(S.instance.state.open, true);
     assert.equal(nodes.bg.style.opacity, '1');
 
@@ -1713,5 +1720,83 @@ describe('Spotlight JS', () => {
       }),
     );
     assert.equal(S.instance.state.open, false);
+  });
+
+  it('starts pinch zoom seamlessly without snapping swipe-close, paging, or return motion', () => {
+    const env = createMockEnv({ width: 390, height: 844, mac: false });
+    env.addGallery();
+    const { S, nodes, canvas } = openViewer(env, SRC_CODE, 1, 390, 844);
+
+    // First finger drifts vertically into swipe-close before second finger lands.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 1, clientX: 150, clientY: 400 }],
+      }),
+    );
+    env.win._advance(16);
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 1, clientX: 150, clientY: 425 }],
+      }),
+    );
+    const dragTy = S.instance.renderState.translateY;
+    const dragBg = Number(nodes.bg.style.opacity);
+    assert.ok(dragTy > 15);
+    assert.ok(dragBg < 1);
+
+    // Second finger landing must preserve visual position, scale, and fade smoothly.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [
+          { identifier: 1, clientX: 150, clientY: 425 },
+          { identifier: 2, clientX: 250, clientY: 425 },
+        ],
+      }),
+    );
+    assert.ok(Math.abs(S.instance.renderState.translateY - dragTy) < 0.01);
+    assert.ok(S.instance.state.scale < 1);
+    assert.ok(Number(nodes.bg.style.opacity) < 1);
+    env.win._advance(350);
+    assert.equal(nodes.bg.style.opacity, '1');
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 1 }, { identifier: 2 }],
+      }),
+    );
+    env.win._advance(500);
+    assert.equal(S.instance.state.scale, 1);
+    assert.equal(S.instance.state.translateY, 0);
+
+    // First finger drifts horizontally into paging before second finger lands.
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 3, clientX: 200, clientY: 400 }],
+      }),
+    );
+    canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 3, clientX: 175, clientY: 400 }],
+      }),
+    );
+    assert.equal(nodes.pagerLayer.style.display, 'block');
+    canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [
+          { identifier: 3, clientX: 175, clientY: 400 },
+          { identifier: 4, clientX: 250, clientY: 400 },
+        ],
+      }),
+    );
+    assert.equal(nodes.pagerLayer.style.display, 'none');
+    assert.equal(S.instance.renderState.translateX, -25);
+    canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 3 }, { identifier: 4 }],
+      }),
+    );
+    env.win._advance(500);
+    assert.equal(S.instance.state.translateX, 0);
   });
 });
