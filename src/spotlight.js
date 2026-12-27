@@ -71,6 +71,9 @@
   // --- Touch / Swipe / Tap ---
   const GESTURE_DEAD_ZONE_PX = 10;
   const TAP_MAX_DURATION_MS = 300;
+  const DOUBLE_TAP_MAX_DELAY_MS = 280;
+  const DOUBLE_TAP_MAX_DISTANCE_PX = 30;
+  const DOUBLE_TAP_ZOOM_SCALE = 2;
   const TOUCH_PAGING_HORIZONTAL_INTENT_RATIO = 0.85;
   const SWIPE_DOWN_THRESHOLD = 100;
   const SWIPE_CLOSE_TRIGGER_MULTIPLIER = 1.5;
@@ -79,6 +82,9 @@
   const SWIPE_CLOSE_UI_PROGRESS_RATIO = 3;
   const SWIPE_SCALE_REDUCTION_BASE = 0.3;
   const SWIPE_THUMBNAIL_RADIUS_FALLBACK = 12;
+  const SWIPE_RADIUS_PRECISION = 1;
+  const SWIPE_RADIUS_EPSILON = 0.05;
+  const SWIPE_PINCH_RADIUS_SNAP_PX = 3;
   const SWIPE_CLOSE_DIVISOR = 150;
   const SWIPE_RETURN_DURATION = 300;
   const CLOSE_FALLBACK_SCALE = 0.92;
@@ -537,6 +543,8 @@
     #dragStart = null;
     #dragVelocity = { y: 0 };
     #touchState = null;
+    #lastTap = null;
+    #singleTapTimer = null;
     #activeTouchCount = 0;
     #isPinching = false;
     #gestureLastScale = 1;
@@ -578,6 +586,7 @@
     #lastCursor = '';
     #lastSwipeUiOpacity = '';
     #lastSwipeBgOpacity = '';
+    #lastSwipeRadius = '';
     #lastDividerClips = ['', '', ''];
     #resizeRafId = null;
 
@@ -695,11 +704,17 @@
       this.#cancelCarouselHide();
     }
 
+    #resetTapState() {
+      this.#lastTap = null;
+      this.#singleTapTimer = this.#clearTimer(this.#singleTapTimer);
+    }
+
     #resetInteractionPointers() {
       this.pointers.clear();
       this.#isPinching = false;
       this.#dragPointerId = null;
       this.#touchState = null;
+      this.#resetTapState();
       this.#dragStart = null;
       this.#dragVelocity = { y: 0 };
       this.#trackpadSwipeToClose = false;
@@ -1818,6 +1833,17 @@
 
       this.#addManagedListener(window, 'pointerup', onPointerEnd);
       this.#addManagedListener(window, 'pointercancel', onPointerEnd);
+      this.#addManagedListener(this.nodes.canvas, 'dblclick', (e) => {
+        if (
+          window.performance.now() - this.#lastTouchTime <
+            INPUT_DETECTION_DELAY ||
+          (typeof e.button === 'number' && e.button !== 0)
+        ) {
+          return;
+        }
+        this.#bumpUiHideTimer();
+        this.#toggleDoubleTapZoom(e.clientX, e.clientY);
+      });
     }
 
     #finishPointerDrag(e) {
@@ -3348,7 +3374,8 @@
       if (!t1 || !t2) {
         return;
       }
-      this.#getCanvasRect(true);
+      this.#resetTapState();
+      this.#getCanvasRect(false);
       let visualChanged = false;
       if (this.#carousel.active) {
         const dominant = this.#getDominantCarouselSlot();
@@ -3450,6 +3477,25 @@
         CONVERGENCE_TRANSLATE;
     }
 
+    #isDoubleTapCandidate(touch, now) {
+      return Boolean(
+        this.#lastTap &&
+        now - this.#lastTap.time <= DOUBLE_TAP_MAX_DELAY_MS &&
+        Math.hypot(
+          touch.clientX - this.#lastTap.x,
+          touch.clientY - this.#lastTap.y,
+        ) <= DOUBLE_TAP_MAX_DISTANCE_PX,
+      );
+    }
+
+    #isUiVisible() {
+      return Boolean(
+        this.nodes &&
+        this.nodes.ui &&
+        this.nodes.ui.classList.contains(CLASS_UI_VISIBLE),
+      );
+    }
+
     #handleTouchStart(e) {
       this.#activeTouchCount = e.touches ? e.touches.length : 0;
       if (
@@ -3468,6 +3514,7 @@
       const touch = e.touches[0];
       const now = window.performance.now();
       if (this.#phase === PHASE.PAGING_SETTLE) {
+        this.#resetTapState();
         this.#stopPagingSpring();
         this.#setPhase(PHASE.PAGING_DRAG);
         this.#touchState = createTouchState(touch, now, {
@@ -3480,6 +3527,9 @@
       }
       if (this.#phase === PHASE.IDLE && this.#carousel.active) {
         this.#abortCarouselToAnchor();
+      }
+      if (this.#isDoubleTapCandidate(touch, now)) {
+        this.#singleTapTimer = this.#clearTimer(this.#singleTapTimer);
       }
       this.#touchState = createTouchState(
         touch,
@@ -3586,6 +3636,7 @@
       if (Math.hypot(dx, dy) < GESTURE_DEAD_ZONE_PX) {
         return false;
       }
+      this.#resetTapState();
       const isZoomed = this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON;
       if (isZoomed) {
         if (this.#tryStartEdgeSwipeClose(state, dx, dy)) {
@@ -3983,6 +4034,29 @@
       );
     }
 
+    #handleTouchTap(state, now) {
+      const x = state.lastX;
+      const y = state.lastY;
+      const prev = this.#lastTap;
+      const isDoubleTap =
+        prev &&
+        state.startedAt - prev.time <= DOUBLE_TAP_MAX_DELAY_MS &&
+        Math.hypot(x - prev.x, y - prev.y) <= DOUBLE_TAP_MAX_DISTANCE_PX;
+      if (isDoubleTap) {
+        this.#resetTapState();
+        this.#toggleDoubleTapZoom(x, y);
+        return;
+      }
+      this.#lastTap = { time: now, x, y };
+      this.#singleTapTimer = this.#clearTimer(this.#singleTapTimer);
+      this.#singleTapTimer = this.#addTimer(() => {
+        this.#singleTapTimer = null;
+        if (this.#phase === PHASE.IDLE) {
+          this.#toggleUi();
+        }
+      }, DOUBLE_TAP_MAX_DELAY_MS);
+    }
+
     #handleTouchEnd(e) {
       this.#activeTouchCount = e.touches ? e.touches.length : 0;
       const state = this.#touchState;
@@ -4012,7 +4086,7 @@
         this.#setPhase(PHASE.IDLE);
         this.#startRenderLoop();
       } else if (this.#isTapGesture(state, now)) {
-        this.#toggleUi();
+        this.#handleTouchTap(state, now);
       }
     }
 
@@ -4021,6 +4095,7 @@
       const state = this.#touchState;
       this.#touchState = null;
       this.#isPinching = false;
+      this.#resetTapState();
 
       if (!state) {
         return;
@@ -4978,6 +5053,7 @@
       this.#currentSwipeBgOpacity = 1;
       this.#lastSwipeUiOpacity = '';
       this.#lastSwipeBgOpacity = '';
+      this.#lastSwipeRadius = '';
       this.#stopRenderLoop();
       this.#resetNodeOpacities();
       if (this.#phase === PHASE.OPENING && this.nodes && this.nodes.bg) {
@@ -5052,8 +5128,12 @@
       }
 
       if (this.nodes && this.nodes.transform) {
-        this.nodes.transform.style.transition = 'none';
-        this.nodes.transform.style.transform = `translate3d(${rs.translateX}px, ${rs.translateY}px, 0) scale(${rs.scale})`;
+        this.#setStyle(this.nodes.transform.style, 'transition', 'none');
+        this.#setStyle(
+          this.nodes.transform.style,
+          'transform',
+          `translate3d(${rs.translateX}px, ${rs.translateY}px, 0) scale(${rs.scale})`,
+        );
         this.#updateZoomDisplay(rs.scale);
         this.#updateSwipeVisuals(rs.translateY);
         this.#updateCursor(rs);
@@ -5099,6 +5179,21 @@
       };
     }
 
+    #setSwipeRadius(radius, effectiveScale) {
+      if (!this.nodes || !this.nodes.imgNode) {
+        return;
+      }
+      const safeScale = Math.max(SCALE_EPSILON, effectiveScale);
+      const nextRadius =
+        radius > SWIPE_RADIUS_EPSILON
+          ? `${(radius / safeScale).toFixed(SWIPE_RADIUS_PRECISION)}px`
+          : '';
+      if (nextRadius !== this.#lastSwipeRadius) {
+        this.#lastSwipeRadius = nextRadius;
+        this.nodes.imgNode.style.borderRadius = nextRadius;
+      }
+    }
+
     #applySwipeOverlayValues(bgOpacity, radius, effectiveScale, uiOpacity) {
       this.#currentSwipeBgOpacity = bgOpacity;
       this.#currentSwipeRadius = radius;
@@ -5122,19 +5217,11 @@
         this.#lastSwipeBgOpacity = bgOpacityStr;
         this.nodes.bg.style.opacity = bgOpacityStr;
       }
-      if (this.nodes && this.nodes.imgNode) {
-        const safeScale = Math.max(SCALE_EPSILON, effectiveScale);
-        this.nodes.imgNode.style.borderRadius = `${(radius / safeScale).toFixed(FLOAT_PRECISION)}px`;
-      }
+      this.#setSwipeRadius(radius, effectiveScale);
     }
 
     #readSwipeReturnUiStart() {
-      const uiVisible = Boolean(
-        this.nodes &&
-        this.nodes.ui &&
-        this.nodes.ui.classList.contains(CLASS_UI_VISIBLE),
-      );
-      if (!uiVisible) {
+      if (!this.#isUiVisible()) {
         (this.#fadeableNodesCache || []).forEach((node) => {
           if (node && node !== this.nodes.bg) {
             node.style.opacity = '';
@@ -5227,10 +5314,12 @@
       anim.currentScale = effectiveScale;
 
       if (this.nodes && this.nodes.transform) {
-        this.nodes.transform.style.transition = 'none';
-        this.nodes.transform.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${effectiveScale})`;
-        this.#updateZoomDisplay(effectiveScale);
-        this.#updateCursor(this.renderState);
+        this.#setStyle(this.nodes.transform.style, 'transition', 'none');
+        this.#setStyle(
+          this.nodes.transform.style,
+          'transform',
+          `translate3d(${x}px, ${y}px, 0) scale(${effectiveScale})`,
+        );
       }
       this.#applySwipeOverlayValues(
         bgOpacity,
@@ -5256,9 +5345,14 @@
     #startPinchOverlayFade(fromBgOpacity, fromRadius) {
       this.#cancelSwipeFade();
       const fromUiOpacity = this.#readSwipeReturnUiStart();
+      const startRadius =
+        fromRadius > SWIPE_PINCH_RADIUS_SNAP_PX ? fromRadius : 0;
+      if (startRadius === 0) {
+        this.#setSwipeRadius(0, 1);
+      }
       if (
         prefersReducedMotion() ||
-        (fromBgOpacity >= 1 && fromRadius <= 0 && fromUiOpacity === null)
+        (fromBgOpacity >= 1 && startRadius <= 0 && fromUiOpacity === null)
       ) {
         this.#clearSwipeAnimationEffects();
         return;
@@ -5272,7 +5366,7 @@
         const t = clamp((now - startTime) / SWIPE_RETURN_DURATION, 0, 1);
         const eased = evalSharedBezier(t);
         const bgOpacity = lerp(fromBgOpacity, 1, eased);
-        const radius = lerp(fromRadius, 0, eased);
+        const radius = lerp(startRadius, 0, eased);
         const uiOpacity =
           fromUiOpacity !== null ? lerp(fromUiOpacity, 1, eased) : null;
         this.#applySwipeOverlayValues(
@@ -5306,6 +5400,7 @@
       this.#currentSwipeBgOpacity = 1;
       this.#lastSwipeUiOpacity = '';
       this.#lastSwipeBgOpacity = '';
+      this.#lastSwipeRadius = '';
       if (this.nodes && this.nodes.imgNode) {
         this.nodes.imgNode.style.borderRadius = '';
       }
@@ -5338,7 +5433,7 @@
       const bgOpacityStr = String(bgOpacity);
       this.#currentSwipeBgOpacity = bgOpacity;
 
-      if (uiOpacityStr !== this.#lastSwipeUiOpacity) {
+      if (this.#isUiVisible() && uiOpacityStr !== this.#lastSwipeUiOpacity) {
         this.#lastSwipeUiOpacity = uiOpacityStr;
         (this.#fadeableNodesCache || []).forEach((node) => {
           if (node && node !== this.nodes.bg) {
@@ -5355,13 +5450,14 @@
         SWIPE_SCALE_REDUCTION_BASE * SWIPE_CLOSE_TRIGGER_MULTIPLIER;
       const scaleOffset = Math.max(0, 1 - morphProgress * maxScaleRed);
       const effectiveScale = this.renderState.scale * scaleOffset;
-      this.nodes.transform.style.transform = `translate3d(${this.renderState.translateX}px, ${this.renderState.translateY}px, 0) scale(${effectiveScale})`;
+      this.#setStyle(
+        this.nodes.transform.style,
+        'transform',
+        `translate3d(${this.renderState.translateX}px, ${this.renderState.translateY}px, 0) scale(${effectiveScale})`,
+      );
 
       this.#currentSwipeRadius = this.#swipeTargetRadius * bgProgress;
-      if (this.nodes.imgNode) {
-        const safeScale = Math.max(SCALE_EPSILON, effectiveScale);
-        this.nodes.imgNode.style.borderRadius = `${(this.#currentSwipeRadius / safeScale).toFixed(FLOAT_PRECISION)}px`;
-      }
+      this.#setSwipeRadius(this.#currentSwipeRadius, effectiveScale);
     }
 
     #applyTransform(options = {}) {
@@ -5370,8 +5466,16 @@
       }
       const source = options.source || this.state;
       const { scale, translateX, translateY } = source;
-      this.nodes.transform.style.transition = options.immediate ? 'none' : '';
-      this.nodes.transform.style.transform = `translate3d(${translateX}px, ${translateY}px, 0) scale(${scale})`;
+      this.#setStyle(
+        this.nodes.transform.style,
+        'transition',
+        options.immediate ? 'none' : '',
+      );
+      this.#setStyle(
+        this.nodes.transform.style,
+        'transform',
+        `translate3d(${translateX}px, ${translateY}px, 0) scale(${scale})`,
+      );
       this.#updateZoomDisplay(scale);
       this.#updateCursor(source);
     }
@@ -5432,6 +5536,23 @@
       } else {
         this.#constrainForActiveZoom();
       }
+      this.#startRenderLoop();
+    }
+
+    #toggleDoubleTapZoom(clientX, clientY) {
+      if (!this.#canZoomNow() || this.calibrationActive) {
+        return;
+      }
+      if (this.#carousel.active) {
+        this.#abortCarouselToAnchor();
+      }
+      if (this.state.scale > MIN_SCALE + ZOOM_IDLE_EPSILON) {
+        this.#resetZoom();
+        return;
+      }
+      const factor = DOUBLE_TAP_ZOOM_SCALE / this.state.scale;
+      this.#zoomAtPoint(factor, clientX, clientY);
+      this.#constrainAndSync();
       this.#startRenderLoop();
     }
 
@@ -5861,7 +5982,7 @@
       }
       #spot-overlay { all: initial; display:none; position:fixed; inset:0; z-index:2147483646; font-family:var(--spot-font); -webkit-font-smoothing:antialiased; touch-action:none; direction: ltr; pointer-events:auto; contain:layout style; isolation:isolate; }
       #spot-overlay, #spot-overlay * { -webkit-user-select:none; user-select:none; }
-      #spot-bg { position:fixed; inset:0; background:var(--spot-bg); opacity:0; }
+      #spot-bg { position:fixed; inset:0; background:var(--spot-bg); opacity:0; will-change:opacity; }
       #spot-shell { position:fixed; inset:0; pointer-events:none; outline:none; }
       #spot-stage { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; z-index:2147483645; }
       #spot-canvas { position:absolute; inset:0; overflow:hidden; pointer-events:auto; display:flex; align-items:center; justify-content:center; touch-action:none; contain:layout style; }
@@ -5869,7 +5990,7 @@
       #spot-pager-track { position:absolute; inset:0; will-change:transform; transform:translate3d(0px, 0px, 0); }
       .spot-pager-frame { position:absolute; top:0; height:100%; overflow:hidden; background:transparent; display:flex; align-items:center; justify-content:center; z-index:1; }
       .spot-pager-img { width:auto; height:auto; max-width:100%; max-height:100%; object-fit:contain; object-position:center; display:block; user-select:none; -webkit-user-drag:none; pointer-events:none; }
-      #spot-transform { touch-action:none; transform-origin:center center; cursor:default; }
+      #spot-transform { touch-action:none; transform-origin:center center; cursor:default; will-change:transform; }
       #spot-transform img { display:block; width:auto; height:auto; max-width:none; max-height:none; object-fit:contain; user-select:none; -webkit-user-drag:none; pointer-events:auto; }
       #spot-img { image-rendering:auto; }
       .spot-nav { position:absolute; top:50%; transform:translateY(-50%); width:50px; height:50px; border-radius:50%; background:rgba(0,0,0,0.35); color:var(--spot-ui-fg); border:1px solid rgba(255,255,255,0.12); backdrop-filter:blur(6px); box-shadow:var(--spot-shadow); display:flex; align-items:center; justify-content:center; font-size:0; cursor:pointer; pointer-events:auto; opacity:1; visibility:visible; transition:background var(--spot-anim), transform var(--spot-anim), opacity var(--spot-anim), visibility 0s linear 0s; z-index:2147483650; }
@@ -5884,7 +6005,7 @@
       .spot-topbar { display:flex; align-items:center; gap:18px; height:50px; }
       .spot-controls { margin-left:auto; display:flex; align-items:center; gap:10px; }
       .spot-controls svg { width:21px; height:21px; }
-      .spot-controls .spot-btn { opacity:0.5; transition:opacity var(--spot-anim), background 150ms ease; will-change:opacity; }
+      .spot-controls .spot-btn { opacity:0.5; transition:opacity var(--spot-anim), background 150ms ease; }
       .spot-controls .spot-btn:hover { opacity:1; }
       .spot-counter { font-size:15px; font-weight:600; letter-spacing:0.08em; color:var(--spot-ui-fg); opacity:0.5; min-width:10ch; max-width:12ch; height:50px; padding:15px; box-sizing:border-box; display:flex; align-items:flex-end; justify-content:center; white-space:nowrap; font-variant-numeric:tabular-nums; -webkit-font-feature-settings:"tnum" 1; font-feature-settings:"tnum" 1; }
       .spot-btn { width:50px; height:50px; border-radius:6px; border:none; background:transparent; color:var(--spot-ui-fg); display:flex; align-items:center; justify-content:center; font-size:16px; font-weight:600; cursor:pointer; transition:background 150ms ease; font-variant-numeric:tabular-nums; -webkit-font-feature-settings:"tnum" 1; font-feature-settings:"tnum" 1; }

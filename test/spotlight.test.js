@@ -1799,4 +1799,140 @@ describe('Spotlight JS', () => {
     env.win._advance(500);
     assert.equal(S.instance.state.translateX, 0);
   });
+
+  it('toggles zoom on double-click and double-tap without flickering UI or updating hidden UI on swipe', () => {
+    const env = createMockEnv({ width: 1000, height: 800, mac: true });
+    env.addGallery();
+    const { S, nodes, canvas } = openViewer(env, SRC_CODE, 0, 1000, 800);
+
+    // Desktop double-click zooms smoothly to 2x anchored at click point.
+    canvas.dispatchEvent(
+      env.makeEvent('dblclick', { button: 0, clientX: 700, clientY: 400 }),
+    );
+    assert.equal(S.instance.state.scale, 2);
+    assert.equal(S.instance.state.translateX, -200);
+    assert.equal(S.instance.state.translateY, 0);
+    env.win._advance(600);
+    assert.equal(S.instance.renderState.scale, 2);
+    assert.equal(nodes.zoomDisplay.textContent, '200%');
+
+    // Second double-click resets smoothly back to 100%.
+    canvas.dispatchEvent(
+      env.makeEvent('dblclick', { button: 0, clientX: 700, clientY: 400 }),
+    );
+    assert.equal(S.instance.state.scale, 1);
+    assert.equal(S.instance.state.translateX, 0);
+    env.win._advance(600);
+    assert.equal(S.instance.renderState.scale, 1);
+
+    // Phone double-tap zooms in without toggling UI; single tap toggles after delay.
+    const phoneEnv = createMockEnv({ width: 390, height: 844, mac: false });
+    phoneEnv.addGallery();
+    const phone = openViewer(phoneEnv, SRC_CODE, 0, 390, 844);
+    const uiClassBefore = phone.nodes.ui.className;
+
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchstart', {
+        touches: [{ identifier: 1, clientX: 300, clientY: 422 }],
+      }),
+    );
+    phoneEnv.win._advance(40);
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 1 }],
+      }),
+    );
+    phoneEnv.win._advance(120);
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchstart', {
+        touches: [{ identifier: 2, clientX: 305, clientY: 422 }],
+      }),
+    );
+    phoneEnv.win._advance(40);
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 2 }],
+      }),
+    );
+    assert.equal(phone.S.instance.state.scale, 2);
+    assert.equal(phone.nodes.ui.className, uiClassBefore);
+    phoneEnv.win._advance(500);
+    assert.equal(phone.S.instance.renderState.scale, 2);
+
+    // Second double-tap resets zoom to 100% without changing UI visibility.
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchstart', {
+        touches: [{ identifier: 3, clientX: 200, clientY: 422 }],
+      }),
+    );
+    phoneEnv.win._advance(40);
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 3 }],
+      }),
+    );
+    phoneEnv.win._advance(120);
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchstart', {
+        touches: [{ identifier: 4, clientX: 200, clientY: 422 }],
+      }),
+    );
+    phoneEnv.win._advance(40);
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 4 }],
+      }),
+    );
+    assert.equal(phone.S.instance.state.scale, 1);
+    assert.equal(phone.nodes.ui.className, uiClassBefore);
+    phoneEnv.win._advance(500);
+
+    // Single tap toggles hidden UI after double-tap window.
+    phoneEnv.win._advance(2000);
+    const hiddenClass = phone.nodes.ui.className;
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchstart', {
+        touches: [{ identifier: 5, clientX: 200, clientY: 422 }],
+      }),
+    );
+    phoneEnv.win._advance(40);
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 5 }],
+      }),
+    );
+    assert.equal(phone.nodes.ui.className, hiddenClass);
+    phoneEnv.win._advance(320);
+    assert.notEqual(phone.nodes.ui.className, hiddenClass);
+
+    // Swiping while UI is hidden skips mutating hidden UI node opacity.
+    phoneEnv.win._advance(2000);
+    phone.nodes.ui.style.opacity = '';
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchstart', {
+        touches: [{ identifier: 6, clientX: 200, clientY: 400 }],
+      }),
+    );
+    phoneEnv.win._advance(16);
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchmove', {
+        touches: [{ identifier: 6, clientX: 200, clientY: 425 }],
+      }),
+    );
+    assert.equal(phone.nodes.ui.style.opacity, '');
+    phone.canvas.dispatchEvent(
+      phoneEnv.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 6 }],
+      }),
+    );
+    phoneEnv.win._advance(400);
+    // Swipe-return keeps zoomDisplay stable at 100%.
+    assert.equal(phone.nodes.zoomDisplay.textContent, '100%');
+  });
 });
