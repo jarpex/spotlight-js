@@ -1935,4 +1935,286 @@ describe('Spotlight JS', () => {
     // Swipe-return keeps zoomDisplay stable at 100%.
     assert.equal(phone.nodes.zoomDisplay.textContent, '100%');
   });
+
+  it('mounts Liquid Glass HIG UI with fallback mode, capsules, disabled bounds, and theme tone', () => {
+    const env = createMockEnv({ width: 1000, height: 800, mac: true });
+    env.addGallery();
+    const { S, nodes } = openViewer(env, SRC_CODE, 0, 1000, 800);
+
+    // Without WebGL2 in Node mock, viewer activates frosted fallback cleanly.
+    assert.equal(
+      S.instance.overlay.classList.contains('spot-glass-fallback'),
+      true,
+    );
+    assert.equal(
+      S.instance.overlay.classList.contains('spot-has-webgl'),
+      false,
+    );
+    assert.equal(nodes.glassCanvas.id, 'spot-glass-canvas');
+    assert.equal(nodes.prevBtn.parentNode, nodes.shell);
+    assert.equal(nodes.nextBtn.parentNode, nodes.shell);
+
+    // Grouped zoom capsule, counter pill, fullscreen/close circles, caption pill.
+    assert.equal(nodes.counter.parentNode, nodes.counterPill);
+    assert.equal(nodes.zoomOut.parentNode, nodes.zoomGroup);
+    assert.equal(nodes.zoomDisplay.parentNode, nodes.zoomGroup);
+    assert.equal(nodes.zoomIn.parentNode, nodes.zoomGroup);
+    assert.equal(nodes.zoomGroup.getAttribute('role'), 'group');
+    assert.equal(nodes.caption.getAttribute('data-glass'), '');
+    assert.equal(nodes.counterPill.getAttribute('data-tone'), 'dark');
+
+    // Zoom-out disabled at 100% and enabled once zoomed in.
+    assert.equal(nodes.zoomOut.hasAttribute('disabled'), true);
+    nodes.zoomIn.dispatchEvent(env.makeEvent('click'));
+    env.win._advance(400);
+    assert.equal(nodes.zoomOut.hasAttribute('disabled'), false);
+    assert.equal(nodes.zoomIn.hasAttribute('disabled'), false);
+
+    // Paging (button or touch swipe) and pinch keep UI visible without suppression flicker.
+    nodes.nextBtn.dispatchEvent(env.makeEvent('click'));
+    assert.equal(nodes.ui.classList.contains('spot-ui-visible'), true);
+    env.win._advance(900);
+
+    nodes.canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 10, clientX: 600, clientY: 400 }],
+      }),
+    );
+    nodes.canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 10, clientX: 540, clientY: 400 }],
+      }),
+    );
+    assert.equal(nodes.ui.classList.contains('spot-ui-visible'), true);
+    nodes.canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 10 }],
+      }),
+    );
+    env.win._advance(900);
+
+    nodes.canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [
+          { identifier: 1, clientX: 450, clientY: 400 },
+          { identifier: 2, clientX: 550, clientY: 400 },
+        ],
+      }),
+    );
+    nodes.canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 1 }, { identifier: 2 }],
+      }),
+    );
+    env.win._advance(600);
+
+    // Swipe-close hides UI, nav buttons, and glass canvas immediately on close.
+    S.instance.overlay.dispatchEvent(
+      env.makeEvent('pointermove', {
+        pointerType: 'mouse',
+        clientX: 500,
+        clientY: 400,
+      }),
+    );
+    assert.equal(nodes.ui.classList.contains('spot-ui-visible'), true);
+    nodes.canvas.dispatchEvent(
+      env.makeEvent('touchstart', {
+        touches: [{ identifier: 3, clientX: 500, clientY: 300 }],
+      }),
+    );
+    env.win._advance(20);
+    nodes.canvas.dispatchEvent(
+      env.makeEvent('touchmove', {
+        touches: [{ identifier: 3, clientX: 500, clientY: 440 }],
+      }),
+    );
+    nodes.canvas.dispatchEvent(
+      env.makeEvent('touchend', {
+        touches: [],
+        changedTouches: [{ identifier: 3 }],
+      }),
+    );
+    assert.equal(S.instance.state.open, false);
+    assert.equal(nodes.ui.classList.contains('spot-ui-hidden'), true);
+    assert.equal(nodes.ui.style.opacity, '0');
+    assert.equal(nodes.ui.style.visibility, 'hidden');
+    assert.equal(nodes.prevBtn.style.visibility, 'hidden');
+    assert.equal(nodes.glassCanvas.style.visibility, 'hidden');
+  });
+
+  it('fades WebGL Liquid Glass HUD linearly on swipe-close without recursive alpha decay or scale', () => {
+    const env = createMockEnv({ width: 1000, height: 800, mac: true });
+    let clearCalls = 0;
+    let drawCalls = 0;
+    const origCreate = env.doc.createElement;
+    env.doc.createElement = (tag) => {
+      const el = origCreate(tag);
+      if (String(tag).toLowerCase() === 'canvas') {
+        el.width = 64;
+        el.height = 64;
+        el.offsetWidth = 48;
+        el.offsetHeight = 48;
+        const noop = () => {};
+        el.getContext = (kind) => {
+          if (kind === '2d') {
+            return {
+              fillStyle: '',
+              fillRect: noop,
+              clearRect: noop,
+              drawImage: noop,
+              getImageData: () => ({
+                data: new Uint8ClampedArray(64 * 64 * 4),
+              }),
+            };
+          }
+          if (kind !== 'webgl2') {
+            return null;
+          }
+          return {
+            VERTEX_SHADER: 1,
+            FRAGMENT_SHADER: 2,
+            COMPILE_STATUS: 3,
+            LINK_STATUS: 4,
+            ACTIVE_UNIFORMS: 5,
+            ARRAY_BUFFER: 6,
+            STATIC_DRAW: 7,
+            FLOAT: 8,
+            TEXTURE0: 9,
+            TEXTURE_2D: 10,
+            TEXTURE_WRAP_S: 11,
+            TEXTURE_WRAP_T: 12,
+            CLAMP_TO_EDGE: 13,
+            TEXTURE_MAG_FILTER: 14,
+            TEXTURE_MIN_FILTER: 15,
+            LINEAR: 16,
+            LINEAR_MIPMAP_LINEAR: 17,
+            RGBA: 18,
+            UNSIGNED_BYTE: 19,
+            UNPACK_FLIP_Y_WEBGL: 20,
+            UNPACK_PREMULTIPLY_ALPHA_WEBGL: 21,
+            MAX_TEXTURE_SIZE: 22,
+            COLOR_BUFFER_BIT: 23,
+            BLEND: 24,
+            ONE: 25,
+            ONE_MINUS_SRC_ALPHA: 26,
+            TRIANGLE_STRIP: 27,
+            NO_ERROR: 0,
+            createShader: () => ({}),
+            shaderSource: noop,
+            compileShader: noop,
+            getShaderParameter: () => true,
+            getShaderInfoLog: () => '',
+            createProgram: () => ({}),
+            attachShader: noop,
+            bindAttribLocation: noop,
+            linkProgram: noop,
+            getProgramParameter: (p, param) => (param === 5 ? 0 : true),
+            getActiveUniform: () => ({ name: 'u' }),
+            getUniformLocation: () => ({}),
+            createBuffer: () => ({}),
+            bindBuffer: noop,
+            bufferData: noop,
+            enableVertexAttribArray: noop,
+            vertexAttribPointer: noop,
+            createTexture: () => ({}),
+            activeTexture: noop,
+            bindTexture: noop,
+            texParameteri: noop,
+            texImage2D: noop,
+            generateMipmap: noop,
+            pixelStorei: noop,
+            useProgram: noop,
+            uniform1i: noop,
+            uniform1f: noop,
+            uniform2f: noop,
+            uniform3fv: noop,
+            uniform4f: noop,
+            getParameter: () => 4096,
+            getError: () => 0,
+            viewport: noop,
+            clearColor: noop,
+            clear: () => {
+              clearCalls += 1;
+            },
+            enable: noop,
+            blendFunc: noop,
+            drawArrays: () => {
+              drawCalls += 1;
+            },
+          };
+        };
+      }
+      return el;
+    };
+    env.win.Float32Array = Float32Array;
+    env.win.Uint8Array = Uint8Array;
+    env.win.Uint8ClampedArray = Uint8ClampedArray;
+    env.ctx.Float32Array = Float32Array;
+    env.ctx.Uint8Array = Uint8Array;
+    env.ctx.Uint8ClampedArray = Uint8ClampedArray;
+    env.ctx.Node = env.win.Node;
+    env.win.matchMedia = () => ({
+      matches: false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    env.win.devicePixelRatio = 2;
+
+    env.addGallery();
+    const { S, nodes, canvas } = openViewer(env, SRC_CODE, 0, 1000, 800);
+    assert.equal(S.instance.overlay.classList.contains('spot-has-webgl'), true);
+    env.win._advance(400);
+    assert.equal(nodes.topbar.style.opacity, '1.000');
+    assert.equal(nodes.topbar.style.transform.includes('scale('), false);
+    assert.equal(nodes.bottombar.style.transform.includes('scale('), false);
+    assert.equal(nodes.prevBtn.style.transform, 'translateX(0.00px)');
+    assert.equal(nodes.nextBtn.style.transform, 'translateX(0.00px)');
+
+    // Revealing prev button on slide 1 draws its WebGL glass synchronously on the same frame.
+    const drawsBeforeNav = drawCalls;
+    nodes.nextBtn.dispatchEvent(env.makeEvent('click'));
+    assert.equal(nodes.prevBtn.style.display, '');
+    assert.ok(drawCalls > drawsBeforeNav);
+    env.win._advance(900);
+
+    // Step downward in swipe-close: opacity must track distance linearly, never decay recursively.
+    for (let i = 0; i < 3; i++) {
+      canvas.dispatchEvent(
+        env.makeEvent('wheel', {
+          deltaX: 0,
+          deltaY: 10,
+          deltaMode: 0,
+          ctrlKey: false,
+          clientX: 500,
+          clientY: 400,
+        }),
+      );
+    }
+    const opAfter30 = Number(nodes.topbar.style.opacity);
+    assert.ok(Math.abs(opAfter30 - (1 - 30 / 50)) < 0.05);
+
+    // Stepping back upward restores opacity cleanly (proving #hudAlpha stayed intact).
+    canvas.dispatchEvent(
+      env.makeEvent('wheel', {
+        deltaX: 0,
+        deltaY: -10,
+        deltaMode: 0,
+        ctrlKey: false,
+        clientX: 500,
+        clientY: 400,
+      }),
+    );
+    const opAfterUp = Number(nodes.topbar.style.opacity);
+    assert.ok(opAfterUp > opAfter30);
+
+    // Closing clears WebGL immediately and hides all HUD elements synchronously.
+    const clearsBefore = clearCalls;
+    S.instance.close();
+    assert.equal(nodes.topbar.style.opacity, '0.000');
+    assert.equal(nodes.ui.style.visibility, 'hidden');
+    assert.equal(nodes.glassCanvas.style.visibility, 'hidden');
+    assert.ok(clearCalls > clearsBefore);
+  });
 });
