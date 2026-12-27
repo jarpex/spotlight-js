@@ -2177,7 +2177,39 @@ describe('Spotlight JS', () => {
     nodes.nextBtn.dispatchEvent(env.makeEvent('click'));
     assert.equal(nodes.prevBtn.style.display, '');
     assert.ok(drawCalls > drawsBeforeNav);
-    env.win._advance(900);
+    env.win._advance(2100);
+    assert.equal(nodes.topbar.style.opacity, '0.000');
+
+    // Continuous mouse movement must not pause or restart the HUD show animation.
+    S.instance.overlay.dispatchEvent(
+      env.makeEvent('pointermove', {
+        pointerType: 'mouse',
+        clientX: 100,
+        clientY: 100,
+      }),
+    );
+    for (let i = 1; i <= 10; i++) {
+      S.instance.overlay.dispatchEvent(
+        env.makeEvent('pointermove', {
+          pointerType: 'mouse',
+          clientX: 100 + i * 5,
+          clientY: 100,
+        }),
+      );
+      env.win._advance(16);
+    }
+    assert.ok(Number(nodes.topbar.style.opacity) > 0.3);
+    for (let i = 11; i <= 25; i++) {
+      S.instance.overlay.dispatchEvent(
+        env.makeEvent('pointermove', {
+          pointerType: 'mouse',
+          clientX: 100 + i * 5,
+          clientY: 100,
+        }),
+      );
+      env.win._advance(16);
+    }
+    assert.equal(nodes.topbar.style.opacity, '1.000');
 
     // Step downward in swipe-close: opacity must track distance linearly, never decay recursively.
     for (let i = 0; i < 3; i++) {

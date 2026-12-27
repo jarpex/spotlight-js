@@ -3222,12 +3222,20 @@ void main(){
       }
     }
 
+    #isHudAnimRunningTo(target) {
+      return (
+        this.#glassActive &&
+        this.#hudRafId !== null &&
+        this.#hudTarget === target
+      );
+    }
+
     #startHudAnim(target, immediate = false) {
-      this.#hudTarget = target;
-      if (this.#hudRafId !== null) {
-        cancelAnimationFrame(this.#hudRafId);
-        this.#hudRafId = null;
+      if (!immediate && this.#isHudAnimRunningTo(target)) {
+        return;
       }
+      this.#hudTarget = target;
+      this.#stopHudAnim();
       if (!this.#glassActive) {
         this.#hudAlpha = target;
         return;
@@ -4179,15 +4187,23 @@ void main(){
       if (!this.nodes || !this.nodes.ui) {
         return;
       }
+      const alreadyShown =
+        this.nodes.ui.classList.contains(CLASS_UI_VISIBLE) &&
+        this.#hudTarget === 1 &&
+        (this.#hudRafId !== null ||
+          Math.abs(1 - this.#hudAlpha) <= HUD_ALPHA_EPSILON);
       this.nodes.ui.classList.add(CLASS_UI_VISIBLE);
       this.nodes.ui.classList.remove(CLASS_UI_HIDDEN);
       if (this.overlay) {
         this.overlay.classList.remove(CLASS_NAV_HIDDEN);
       }
+      this.#setUiElementsVisibility('');
+      if (alreadyShown) {
+        return;
+      }
       if (this.#glass) {
         this.#glass.measure();
       }
-      this.#setUiElementsVisibility('');
       this.#startHudAnim(1);
     }
 
